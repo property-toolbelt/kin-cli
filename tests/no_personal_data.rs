@@ -47,9 +47,10 @@ fn is_dummy_number(n: &str) -> bool {
         || n.starts_with("1555")
 }
 
-/// Replaces each 40-character lowercase hex run, the commit SHA a pinned
-/// action carries, with `x`s, so its digits are not read as a number.
-fn mask_commit_shas(line: &str) -> String {
+/// Replaces each 40- or 64-character lowercase hex run (the commit SHA a
+/// pinned action carries, or a download's SHA-256) with `x`s, so its digits
+/// are not read as a number.
+fn mask_hex_digests(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut run = String::new();
     for c in line.chars().chain(std::iter::once('\n')) {
@@ -57,8 +58,8 @@ fn mask_commit_shas(line: &str) -> String {
             run.push(c);
             continue;
         }
-        if run.len() == 40 {
-            out.push_str(&"x".repeat(40));
+        if matches!(run.len(), 40 | 64) {
+            out.push_str(&"x".repeat(run.len()));
         } else {
             out.push_str(&run);
         }
@@ -71,7 +72,7 @@ fn mask_commit_shas(line: &str) -> String {
 
 /// The personal-data shapes on one line, each as `kind value`.
 fn scan_line(line: &str) -> Vec<String> {
-    let line = &mask_commit_shas(line);
+    let line = &mask_hex_digests(line);
     let mut findings = Vec::new();
     // Phone, loan, policy and card numbers: 7+ digit runs, and the
     // 3-3-4 phone shape.
@@ -209,6 +210,7 @@ fn the_scanner_flags_real_shapes_and_passes_dummies() {
         "100 Example St, Exampleton",
         "$111,111.11",
         "- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+        "GITLEAKS_SHA256: \"551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb\"",
     ] {
         assert!(
             scan_line(dummy).is_empty(),
