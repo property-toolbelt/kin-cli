@@ -5,8 +5,8 @@ version = "0.2.1"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
-repository = "https://github.com/piekstra/kin-cli"
-homepage = "https://github.com/piekstra/kin-cli"
+repository = "https://github.com/property-toolbelt/kin-cli"
+homepage = "https://github.com/property-toolbelt/kin-cli"
 authors = ["piekstra"]
 publish = false
 

@@ -20,7 +20,7 @@ use kin::parse;
 use kin::session::{self, page_for_term, parse_term, Ctx, Portal, TermSel, BIN};
 use kin::{dto, jar::Jar, mcp};
 
-const REPO: &str = "piekstra/kin-cli";
+const REPO: &str = "property-toolbelt/kin-cli";
 
 /// Read-only CLI for the Kin Insurance customer portal: policies, coverages,
 /// documents, and payments (conforms to piekstra-cli/1).
