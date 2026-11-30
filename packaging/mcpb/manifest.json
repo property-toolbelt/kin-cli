@@ -11,11 +11,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/piekstra/kin-cli"
+    "url": "https://github.com/property-toolbelt/kin-cli"
   },
-  "homepage": "https://github.com/piekstra/kin-cli",
-  "documentation": "https://github.com/piekstra/kin-cli#use-with-claude",
-  "support": "https://github.com/piekstra/kin-cli/issues",
+  "homepage": "https://github.com/property-toolbelt/kin-cli",
+  "documentation": "https://github.com/property-toolbelt/kin-cli#use-with-claude",
+  "support": "https://github.com/property-toolbelt/kin-cli/issues",
   "license": "AGPL-3.0-only",
   "keywords": [
     "insurance",

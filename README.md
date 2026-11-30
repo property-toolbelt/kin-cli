@@ -20,7 +20,7 @@ $ kin payments list --all
 ## Install
 
 ```sh
-cargo install --git https://github.com/piekstra/kin-cli --locked
+cargo install --git https://github.com/property-toolbelt/kin-cli --locked
 # or, from a checkout (also signs the binary on macOS):
 make install
 ```
@@ -90,7 +90,7 @@ Or install the `kin-cli` plugin from
 command.
 
 **Claude Desktop.** Download `kin-<version>.mcpb` from the
-[latest release](https://github.com/piekstra/kin-cli/releases/latest) and open it. It
+[latest release](https://github.com/property-toolbelt/kin-cli/releases/latest) and open it. It
 asks for nothing: the bundled `kin` reads the session your installed `kin` stored. On
 macOS the bundled binary is a different program to the keychain, so its first call
 raises a keychain prompt for the `piekstra.kin` item; choose **Always Allow**, or every
