@@ -374,21 +374,28 @@ mod tests {
 
     #[cfg(unix)]
     impl World {
-        /// Run `script` with `~/.config/kin` this world's directory. Whether it
-        /// succeeded.
-        fn sh(&self, script: &str) -> bool {
+        /// Run `script` with `~/.config/kin` this world's directory, and what it
+        /// said when it failed. Only the system's own tools are on its `PATH`
+        /// and nothing else is in its environment, so a block that came to name
+        /// `kin` could reach neither the installed one nor its keychain.
+        fn sh(&self, script: &str) -> Result<(), String> {
             let home = self.root.join("home");
             if !home.exists() {
                 std::fs::create_dir_all(home.join(".config")).unwrap();
                 std::os::unix::fs::symlink(&self.root, home.join(".config/kin")).unwrap();
             }
-            std::process::Command::new("/bin/sh")
+            let out = std::process::Command::new("/bin/sh")
                 .args(["-c", script])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &home)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+                .output()
+                .unwrap();
+            if out.status.success() {
+                return Ok(());
+            }
+            let said = String::from_utf8_lossy(&out.stderr);
+            Err(format!("{}: {said}\n{script}", out.status))
         }
 
         /// The config and its two copies, each `None` when it is not there.
@@ -399,9 +406,9 @@ mod tests {
 
         /// Run `script`, then again: the second run fails and changes nothing.
         fn sh_twice(&self, script: &str) {
-            assert!(self.sh(script), "{script}");
+            self.sh(script).unwrap();
             let after = self.files();
-            assert!(!self.sh(script), "{script}");
+            self.sh(script).unwrap_err();
             assert_eq!(self.files(), after, "{script}");
         }
     }
@@ -446,7 +453,7 @@ mod tests {
         // And to this version again.
         // The block for a config 0.2 deleted does nothing while there is one.
         let waiting = w.files();
-        assert!(!w.sh(&back_after_forget));
+        w.sh(&back_after_forget).unwrap_err();
         assert_eq!(w.files(), waiting);
         w.sh_twice(&back);
         assert_eq!(w.files(), [Some(before), None, Some(newest.clone())]);
@@ -484,14 +491,28 @@ mod tests {
 
         // No copy: the config is saved and stays, however often it is run.
         for _ in 0..2 {
-            assert!(!w.sh(&to_0_2));
+            w.sh(&to_0_2).unwrap_err();
             assert_eq!(w.files(), [kept.clone(), kept.clone(), None]);
         }
+
+        // 0.2 wrote nothing: this version's own file is not kept as 0.2's.
+        w.sh_twice(&back);
+        assert_eq!(w.files(), [kept.clone(), None, None]);
+        // It did, in either layout: its file is.
+        for by_0_2 in [r#"{"policy":"KIN-2"}"#, "{\n  \"policy\": \"KIN-2\"\n}"] {
+            let _ = std::fs::remove_file(w.root.join("config.json.pre-profiles"));
+            w.sh(&to_0_2).unwrap_err();
+            std::fs::write(w.root.join("config.json"), by_0_2).unwrap();
+            w.sh_twice(&back);
+            assert_eq!(w.files(), [kept.clone(), None, Some(by_0_2.into())]);
+        }
+        std::fs::remove_file(w.root.join("config.json.pre-profiles")).unwrap();
+        w.sh(&to_0_2).unwrap_err();
 
         // 0.2 signed in, then forgot that login, which deletes its config.
         std::fs::write(w.root.join("config.json.pre-profiles"), "{}").unwrap();
         std::fs::remove_file(w.root.join("config.json")).unwrap();
-        assert!(!w.sh(&back));
+        w.sh(&back).unwrap_err();
         assert_eq!(w.files(), [None, kept.clone(), Some("{}".into())]);
         w.sh_twice(&back_after_forget);
         assert_eq!(w.files(), [kept, None, None]);

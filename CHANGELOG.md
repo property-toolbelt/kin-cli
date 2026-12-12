@@ -102,12 +102,27 @@ Then install 0.2.x. The commands here use the default folder; with `XDG_CONFIG_H
 the one `kin config path` names. Each block stops before it would overwrite a saved file, so
 running one twice changes nothing more.
 
+If the adopted profile's login email changed while you used 0.3.0, sign in again before any
+other `kin` command, and before starting a `kin mcp` server:
+
+```console
+$ kin auth login --username <EMAIL> --overwrite    # with 0.2.x
+```
+
+0.2.x and the adopted profile share one keychain item, named after the old email. It now holds
+the new login's password and session, while the restored config names the old login, and 0.2.x
+does not compare the two: it would show the new login's policies as the old one's, and send
+Kin the old email with the new login's password. `--overwrite` asks for the password instead
+of using the stored one. `auth status --verify` cannot tell: it checks that the session works,
+not whose it is. If `op_ref` is set, the password comes from there, so for another login than
+the restored one run `kin config unset op_ref` first.
+
 - There is no `config.json.pre-profiles` when 0.3.0 wrote the first config, or once the
   adopted profile was forgotten or removed. The last line then fails with the config saved:
   go on, and sign in again with 0.2.x.
 - Otherwise 0.2.x finds its sign-in, because the keychain item never moved. What 0.3.0
   changed since (`config set|unset`, `auth login --username|--channel`) is not in the
-  restored file: set it again.
+  restored file: set it again, the login first, as above.
 - 0.2.x cannot reach the sign-ins of profiles added since. They stay in
   `~/.config/kin/vault/`.
 - `config.json.profiles` names your logins, and no `kin` command removes it. Delete it if you
@@ -117,11 +132,13 @@ To get the profiles back, install 0.3.0 again and, before any other `kin` comman
 
 ```sh
 test -e ~/.config/kin/config.json.profiles &&
-  cp ~/.config/kin/config.json ~/.config/kin/config.json.pre-profiles &&
+  { grep -q '"profiles" *:' ~/.config/kin/config.json ||
+    cp ~/.config/kin/config.json ~/.config/kin/config.json.pre-profiles; } &&
   mv ~/.config/kin/config.json.profiles ~/.config/kin/config.json
 ```
 
-The first copy keeps 0.2.x's newest settings for another way back. If 0.2.x's
+The copy keeps 0.2.x's newest settings for another way back. A `config.json` that still has
+`profiles` is 0.3.0's own, not written by 0.2.x since, and is not copied. If 0.2.x's
 `auth logout --forget` deleted `config.json`, that copy fails and nothing changes. Run this
 instead, which also removes the old copy, since it names the forgotten login:
 
@@ -131,12 +148,25 @@ test ! -e ~/.config/kin/config.json && test -e ~/.config/kin/config.json.profile
   mv ~/.config/kin/config.json.profiles ~/.config/kin/config.json
 ```
 
+If you signed in to another login with either version in between, sign in to the adopted
+profile again before any other command, with the email the profile is for:
+
+```console
+$ kin --profile <NAME> auth login --username <EMAIL> --overwrite
+```
+
+The reason is the same: the config that came back may not name the login whose password and
+session the shared keychain item now holds. 0.2.x does not record whose they are, so 0.3.0
+takes them for the login the item is named after. The other profiles are in the vault, which
+0.2.x never touches. `op_ref` needs the same care as above
+(`kin --profile <NAME> config unset op_ref`).
+
 Every profile then has the settings it had, and its sign-in unless 0.2.x signed out of it,
 with no `profiles adopt` to run. What 0.2.x changed in between is not in the file:
 
 - `config set|unset`: make the change again with `kin --profile <NAME> config set|unset`.
 - `auth login --username|--channel`: run `kin --profile <NAME> auth login` with the same
-  flags.
+  flags, and for another login with `--overwrite`, first, as above.
 - `auth logout`: run `kin --profile <NAME> auth login`.
 
 ## 0.2.1 — 2026-11-04
