@@ -514,7 +514,10 @@ fn an_auth_failure_names_the_sign_in_command() {
     for name in TOOLS {
         let text = err(&tools, name, json!({}));
         assert!(text.starts_with("auth:"), "{name}: {text}");
-        assert!(text.contains("kin auth login"), "{name}: {text}");
+        assert!(
+            text.contains("kin --profile <NAME> auth login"),
+            "{name}: {text}"
+        );
     }
 }
 

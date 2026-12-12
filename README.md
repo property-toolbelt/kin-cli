@@ -94,8 +94,12 @@ kin --profile home auth login --code 123456                # finish a parked log
 
 Every command takes `--json` (one schema-tagged document on stdout), `-v`,
 `-q`. Every command in the table but `profiles`, `config path|show`, `mcp`'s
-tool list, `info`, `completions` and `self-update` needs `--profile <NAME>`. Exit codes: 0 ok, 2 usage, 3 sign-in needed, 4 not found, 5 Kin
-answered unexpectedly.
+tool list, `info`, `completions` and `self-update` needs `--profile <NAME>`.
+
+Exit codes: 0 ok, 1 another failure (such as a profile another command changed
+meanwhile), 2 usage, 3 sign-in needed, 4 not found, 5 Kin answered
+unexpectedly, or another `kin` held the config lock for 10 seconds (nothing
+was changed; try again), 6 a confirmation that could not be asked.
 
 `POLICY` is a policy number or a unique part of its address; the
 default is the profile's `policy`, else the account's only (or only active)

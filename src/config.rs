@@ -6,6 +6,8 @@
 //! only the profile that adopted that sign-in (`kin profiles adopt <NAME>`)
 //! reads them, for any key its own settings leave unset.
 
+use std::path::PathBuf;
+
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::private_file::{self, Replace};
@@ -143,13 +145,12 @@ impl Config {
 /// top-level (pre-profiles) settings: `config.json.pre-profiles`.
 pub const PRE_PROFILES_SUFFIX: &str = "pre-profiles";
 
-/// Change the config: every write kin makes to it but the `profiles`
-/// command's own goes through here. One [`ConfigStore::update`], so `change`
+/// Change the config, for a write that keeps every login. One [`ConfigStore::update`], so `change`
 /// sees the file as it is now, under the config lock, and no concurrent writer
 /// is undone. Do keychain and network work before, never inside `change`.
 ///
 /// When the write drops the top-level settings kin kept before profiles (they
-/// move under the adopted profile, or go with it), the file as it was is
+/// move under the adopted profile), the file as it was is
 /// copied to `config.json.pre-profiles` first, once: kin 0.2 reads only those
 /// keys, so the copy is how to go back to it.
 pub fn update<R>(
@@ -167,13 +168,29 @@ pub fn update<R>(
     })
 }
 
+fn pre_profiles_copy(store: &ConfigStore) -> Result<PathBuf, CliError> {
+    let mut name = store.path()?.into_os_string();
+    name.push(format!(".{PRE_PROFILES_SUFFIX}"));
+    Ok(PathBuf::from(name))
+}
+
+/// Remove the copy, which names a login that is being forgotten. One already
+/// gone is fine.
+fn remove_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
+    let copy = pre_profiles_copy(store)?;
+    match std::fs::remove_file(&copy) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(CliError::Other(format!("removing {}: {e}", copy.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Copy the config file to `config.json.pre-profiles`, owner-only and whole or
 /// not at all, unless a copy is there.
 fn keep_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
     let path = store.path()?;
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{PRE_PROFILES_SUFFIX}"));
-    let copy = std::path::PathBuf::from(name);
+    let copy = pre_profiles_copy(store)?;
     if copy.exists() {
         return Ok(());
     }
@@ -211,31 +228,66 @@ pub fn store_login(
     })
 }
 
+/// Refuse when profile `name` is no longer as the command read it (`read`):
+/// another command changed its settings (a new sign-in, say), or renamed or
+/// removed it.
+pub fn check_unchanged(cfg: &Config, name: &ProfileName, read: &Settings) -> Result<(), CliError> {
+    if cfg.profiles.contains(name) && cfg.settings(name)? == *read {
+        return Ok(());
+    }
+    Err(CliError::Other(format!(
+        "profile `{name}` changed while this command signed it out; the config is left as the \
+         other change made it"
+    ))
+    .with_remedy(format!(
+        "see `kin profiles list`, then run `kin --profile {name} auth logout --forget` again \
+         to finish"
+    )))
+}
+
 /// `auth logout --forget`: clear `name`'s settings, once its password and
-/// session are gone. `read` is what they were when the command began. If
-/// another command changed them since (a new sign-in, say), or renamed or
-/// removed the profile, this refuses and leaves that change in place.
+/// session are gone, when they are still what the command read
+/// ([`check_unchanged`]). For the adopted profile the copy kept from before
+/// profiles goes too: it holds the same login.
 pub fn forget_settings(
     store: &ConfigStore,
     name: &ProfileName,
     read: &Settings,
 ) -> Result<(), CliError> {
-    update(store, |cfg| {
-        if !cfg.profiles.contains(name) || cfg.settings(name)? != *read {
-            return Err(CliError::Other(format!(
-                "profile `{name}` changed while this command signed it out; the config is left \
-                 as the other change made it"
-            ))
-            .with_remedy(
-                "see `kin profiles list`, then run `kin --profile <NAME> auth logout --forget` \
-                 again to finish",
-            ));
-        }
+    store.update(|cfg: &mut Config| {
+        check_unchanged(cfg, name, read)?;
         cfg.update_settings(name, |s| {
             *s = Settings::default();
             Ok(())
-        })
+        })?;
+        if cfg.profiles.legacy_credential(name).is_some() {
+            remove_pre_profiles_copy(store)?;
+        }
+        Ok(())
     })
+}
+
+/// `profiles remove` of the adopted profile: drop the top-level settings that
+/// were its sign-in's (`item`, the keychain account), and the copy of them.
+pub fn forget_pre_profiles(
+    store: &ConfigStore,
+    name: &ProfileName,
+    item: &str,
+) -> Result<(), CliError> {
+    store.update(|cfg: &mut Config| {
+        // Only while this profile still owns that sign-in.
+        if cfg.profiles.legacy_credential(name) == Some(item) {
+            cfg.legacy = Settings::default();
+            remove_pre_profiles_copy(store)?;
+        }
+        Ok(())
+    })
+}
+
+/// Whether a sign-in from before profiles is configured that no profile has
+/// adopted. Reads the config alone, never the keychain.
+pub fn has_unadopted_login(cfg: &Config) -> bool {
+    cfg.legacy.username.is_some() && cfg.profiles.legacy_owner().is_none()
 }
 
 pub fn validate_channel(v: &str) -> Result<String, CliError> {
@@ -525,9 +577,63 @@ mod tests {
         forget_settings(&store, &name("work"), &of("work")).unwrap();
         assert!(of("work").is_empty());
         assert!(!of("home").is_empty());
-        // A profile renamed or removed meanwhile is not reported as forgotten.
+        // Renamed meanwhile: refused, and the settings stay under the new name.
+        let read = of("home");
+        store
+            .update(|cfg: &mut Config| cfg.profiles.rename(&name("home"), &name("house")))
+            .unwrap();
+        let e = forget_settings(&store, &name("home"), &read).unwrap_err();
+        assert!(e.to_string().contains("`home` changed"), "{e}");
+        assert_eq!(of("house"), read);
+        // A profile removed meanwhile is not reported as forgotten.
         let gone = forget_settings(&store, &name("office"), &Settings::default());
         assert_eq!(gone.unwrap_err().exit_code(), 1);
+    }
+
+    /// Forgetting or removing the adopted profile leaves its login in neither the
+    /// config nor the copy, whether or not the top level had moved before.
+    #[test]
+    fn forgetting_the_adopted_login_removes_the_copy_of_it() {
+        for moved_before in [false, true] {
+            for remove in [false, true] {
+                let (store, dir) = on_disk(serde_json::json!({
+                    "username": "old@example.com",
+                    "profiles": {"home": {"legacy_credential": "old@example.com"}, "work": {}}
+                }));
+                let copy = dir.join("config.json.pre-profiles");
+                if moved_before {
+                    store_login(&store, &name("home"), None, Some("text")).unwrap();
+                    assert!(copy.exists());
+                }
+                // Another profile's goodbye leaves the copy alone.
+                forget_settings(&store, &name("work"), &Settings::default()).unwrap();
+                forget_pre_profiles(&store, &name("work"), "old@example.com").unwrap();
+                assert_eq!(copy.exists(), moved_before);
+
+                if remove {
+                    forget_pre_profiles(&store, &name("home"), "old@example.com").unwrap();
+                } else {
+                    let cfg: Config = store.load().unwrap();
+                    let read = cfg.settings(&name("home")).unwrap();
+                    forget_settings(&store, &name("home"), &read).unwrap();
+                }
+                assert!(!copy.exists());
+                let cfg: Config = store.load().unwrap();
+                assert!(cfg.legacy.is_empty());
+            }
+        }
+    }
+
+    /// A config this version wrote holds nothing from before profiles to copy.
+    #[test]
+    fn a_config_with_no_top_level_settings_is_never_copied() {
+        let (store, dir) = on_disk(serde_json::json!({}));
+        update(&store, |cfg| {
+            cfg.profiles.add(name("work"));
+            cfg.update_settings(&name("work"), |s| s.set("policy", "KIN-1"))
+        })
+        .unwrap();
+        assert!(!dir.join("config.json.pre-profiles").exists());
     }
 
     #[test]

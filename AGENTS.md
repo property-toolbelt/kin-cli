@@ -46,8 +46,12 @@ started without one is a usage error naming the flag and the profiles.
   replaces it.
 - The first write that drops the top-level settings copies the file to
   `config.json.pre-profiles` (`config::update`), the way back to 0.2, which
-  reads only those keys.
-- Every config write is a locked read-modify-write: `config::update`, or
+  reads only those keys. Forgetting or removing the adopted profile deletes
+  the copy: it names the same login.
+- Every command a message prints carries `--profile`: the profile's name
+  where it is known (`Ctx::command`), else `<NAME>`.
+- Every config write is a locked read-modify-write: `config::update` (the
+  forgetting ones in `config.rs` call `ConfigStore::update` themselves), or
   `update_in` for the `profiles` command (`ProfileHost::update`). Never
   `load`, then a keychain or network call, then `save`. Do that work first,
   then update, re-checking in the closure what it relied on
@@ -93,7 +97,8 @@ keeps that to one item however many profiles there are. Every
 ## Non-negotiable conventions
 
 - `--json` on every command, one schema-tagged DTO on stdout, diagnostics on
-  stderr. Exit codes: 0 ok, 2 usage, 3 auth, 4 not found, 5 upstream.
+  stderr. Exit codes: 0 ok, 1 other, 2 usage, 3 auth, 4 not
+  found, 5 upstream or the config lock held for 10 s, 6 unconfirmed.
 - Arguments are validated before the keychain or the network is touched.
 - Secrets never go on argv, into a log, or into an error. Errors and
   `--verbose` lines carry URL paths only (`client::path_of`): a document

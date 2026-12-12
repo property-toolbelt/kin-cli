@@ -504,6 +504,7 @@ fn a_keychain_error_says_nothing_of_the_item_or_the_account() {
     assert!(result.is_error());
     let text = result.text();
     assert!(text.contains("`kin --profile home auth status`"), "{text}");
+    assert!(!text.contains("`kin auth"), "{text}");
     for held_back in ["someone", "example.com", "dummy-fragment", "bundle"] {
         assert!(!text.contains(held_back), "{held_back} in {text}");
     }

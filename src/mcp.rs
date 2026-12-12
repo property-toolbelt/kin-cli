@@ -41,7 +41,8 @@ use pk_cli_config::profile::{self, ProfileName};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{resolve, CliError};
 use pk_cli_mcp::{
-    parse_args, ListArgs, Page, PageRequest, Server, ToolDef, ToolError, ToolOutput, Toolset,
+    parse_args, ErrorKind, ListArgs, Page, PageRequest, Server, ToolDef, ToolError, ToolOutput,
+    Toolset,
 };
 use pk_cli_scrape as scrape;
 use schemars::JsonSchema;
@@ -558,34 +559,43 @@ struct PaymentsOut {
 pub struct KinTools<R> {
     server: Server,
     reads: R,
+    /// `kin --profile <NAME>`, the start of every command a message names.
+    command: String,
 }
 
 impl<R: Reads> KinTools<R> {
     pub fn new(reads: R) -> Self {
+        Self::for_command(reads, format!("{BIN} --profile <NAME>"))
+    }
+
+    /// Name `profile` in every command the instructions and the errors give
+    /// (`kin --profile home auth login`): the server acts for that login.
+    pub fn signing_in_as(self, profile: Option<&str>) -> Self {
+        let shown = profile
+            .and_then(|p| ProfileName::parse(p).ok())
+            .map_or_else(|| "<NAME>".to_string(), |p| p.to_string());
+        Self::for_command(self.reads, format!("{BIN} --profile {shown}"))
+    }
+
+    fn for_command(reads: R, command: String) -> Self {
         let server = Server::new(BIN, env!("CARGO_PKG_VERSION"), "Kin Insurance", "kin")
-            .instructions(
+            .instructions(format!(
                 "Access here is read-only: no tool can pay a bill, change a policy or its \
                  coverage, file a claim or change anything at Kin. Signing in spends a one-time \
                  code, so ask for it only when a tool says it is needed. Amounts are US dollars, \
                  as decimal strings. Document results name documents and carry no contents or \
-                 links; the user saves one with `kin --profile <NAME> documents download <id> -o <path>`. \
+                 links; the user saves one with `{command} documents download <id> -o <path>`. \
                  Each new server starts from the session last stored, so a lapsed session can \
-                 show on the first call. kin_payments reports what Kin's payments page lists, which has shown no paging \
-                 so far; if Kin cuts a long history short, nothing here would say so.",
-            );
-        Self { server, reads }
-    }
-
-    /// Name `profile`'s sign-in (`kin --profile <NAME> auth login`) in the
-    /// instructions and every auth error: the server acts for that login.
-    pub fn signing_in_as(mut self, profile: Option<&str>) -> Self {
-        let shown = profile
-            .and_then(|p| ProfileName::parse(p).ok())
-            .map_or_else(|| "<NAME>".to_string(), |p| p.to_string());
-        self.server = self
-            .server
-            .sign_in_command(format!("{BIN} --profile {shown} auth login"));
-        self
+                 show on the first call. kin_payments reports what Kin's payments page lists, \
+                 which has shown no paging so far; if Kin cuts a long history short, nothing \
+                 here would say so.",
+            ))
+            .sign_in_command(format!("{command} auth login"));
+        Self {
+            server,
+            reads,
+            command,
+        }
     }
 
     /// The login's policies. No customer has been seen with none, so an empty list is
@@ -837,13 +847,22 @@ impl<R: Reads> Toolset for KinTools<R> {
         if TOOL_NAMES.contains(&name) {
             self.reads.ready()?;
         }
-        match name {
+        let result = match name {
             "kin_policies" => self.policies(args),
             "kin_policy" => self.policy(args),
             "kin_documents" => self.documents(args),
             "kin_payments" => self.payments(args),
             _ => Err(ToolError::other(format!("unknown tool `{name}`"))),
-        }
+        };
+        // The shared remedy for these names `kin auth status`, which needs the profile.
+        result.map_err(|e| match e.kind() {
+            ErrorKind::Other => e.with_fix(format!(
+                "If it persists, ask the user to check `{} auth status` and `{BIN} --version` in \
+                 a terminal",
+                self.command
+            )),
+            _ => e,
+        })
     }
 }
 

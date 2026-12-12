@@ -212,7 +212,18 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     quiet: cli.common.quiet,
                 },
                 &cli.common,
-            )
+            )?;
+            // A new profile is not the sign-in kept from before profiles.
+            if matches!(cmd, ProfilesCommand::Add { .. })
+                && !cli.common.quiet
+                && config::has_unadopted_login(&store.load()?)
+            {
+                eprintln!(
+                    "note: the sign-in from before profiles is in no profile yet; \
+                     `{BIN} profiles adopt <NAME>` names it, under a name not in use"
+                );
+            }
+            Ok(())
         }
         Command::Auth(cmd) => auth(cli, cmd, &store),
         Command::Config(cmd) => config_cmd(cli, cmd, &store),
@@ -220,7 +231,16 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Documents(cmd) => documents(cli, cmd, &store),
         Command::Payments(cmd) => payments(cli, cmd, &store),
         // Listing the tools needs no profile; each call checks it (`mcp::LivePortal`).
-        Command::Mcp(args) => pk_cli_mcp::run(args, mcp::tools(cli.profile.profile.clone())?),
+        Command::Mcp(args) => {
+            pk_cli_mcp::run(args, mcp::tools(cli.profile.profile.clone())?)?;
+            if args.new_token && !cli.common.quiet {
+                eprintln!(
+                    "note: the server acts for one profile: start it as \
+                     `{BIN} mcp --http --port <PORT> --profile <NAME>`"
+                );
+            }
+            Ok(())
+        }
         Command::SelfUpdate(args) => Updater {
             repo: REPO.into(),
             binary: BIN.into(),
@@ -315,7 +335,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let mut p = profile(cli, store)?;
             // A mailbox that cannot be read (plain `gro`) stops the login here,
             // before a password is read or a code is sent.
-            session::mailbox(&p.settings)?;
+            session::mailbox(&p.settings, &format!("{BIN} --profile {}", p.name))?;
             let name = p.name.clone();
             // Refused before anything is stored.
             session::account(&p.settings, &name, username.as_deref()).map_err(|_| {
@@ -395,7 +415,12 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     status.authenticated = valid;
                     if valid {
                         let jar = http.jar.clone();
-                        bundle::update(&creds, &c.slot, &c.account, |b| b.jar = Some(jar))?;
+                        // Not if an `auth logout` took the session meanwhile.
+                        bundle::update(&creds, &c.slot, &c.account, |b| {
+                            if b.jar.is_some() {
+                                b.jar = Some(jar);
+                            }
+                        })?;
                     }
                 }
             }
@@ -405,28 +430,26 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
         AuthCmd::Logout(args) => {
             let p = profile(cli, store)?;
             let keychain = CredentialStore::for_binary(BIN);
-            let Some(account) = p.settings.username.clone() else {
-                // The bearer token outlives any login, and is what --forget promises.
-                let token_removed = if args.forget {
-                    Some(keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?)
-                } else {
-                    None
-                };
+            let account = p.settings.username.clone();
+            if account.is_none() && !args.forget {
                 if !cli.common.quiet {
                     eprintln!("not logged in");
-                    if let Some(removed) = token_removed {
-                        eprintln!("{}", pk_cli_mcp::forget_note(BIN, removed));
-                    }
                 }
                 return Ok(());
-            };
+            }
             let creds = Store::for_binary(BIN)?;
-            let remote = {
-                let c = ctx(cli, &p, &creds, account);
-                Portal::open(&c)?.sign_out()?
+            let remote = match account {
+                Some(account) => {
+                    let c = ctx(cli, &p, &creds, account);
+                    Portal::open(&c)?.sign_out()?
+                }
+                None => false,
             };
             let mut token_removed = None;
             if args.forget {
+                // Signing out took a while: a sign-in another command stored
+                // meanwhile is not this command's to delete.
+                config::check_unchanged(&store.load()?, &p.name, &p.settings)?;
                 creds.delete(&p.slot)?;
                 // So the next server to start cannot reuse it. A running server read
                 // the token at its start and keeps it in memory, and the variable is

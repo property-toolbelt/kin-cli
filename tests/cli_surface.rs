@@ -247,6 +247,30 @@ fn profiles_add_list_rename_and_remove() {
     assert_eq!(list(&home), ["home"]);
 }
 
+/// Adding a profile beside a sign-in no profile has adopted says so, from the
+/// config alone.
+#[test]
+fn profiles_add_names_an_unadopted_sign_in() {
+    let add = |config: &str| {
+        let home = tmp();
+        std::fs::create_dir_all(home.join("kin")).unwrap();
+        std::fs::write(home.join("kin/config.json"), config).unwrap();
+        let out = kin(&home)
+            .args(["--json", "profiles", "add", "work"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let said = add(r#"{"username": "pat@example.com"}"#);
+    assert!(said.contains("kin profiles adopt <NAME>"), "{said}");
+    assert!(!said.contains("pat@example.com"), "{said}");
+    let adopted = add(r#"{"username": "pat@example.com",
+            "profiles": {"home": {"legacy_credential": "pat@example.com"}}}"#);
+    assert!(!adopted.contains("adopt"), "{adopted}");
+    assert!(!add("{}").contains("adopt"));
+}
+
 #[test]
 fn adopt_with_no_sign_in_from_before_profiles_is_a_usage_error() {
     // No top-level username: kin looks for no keychain item at all.

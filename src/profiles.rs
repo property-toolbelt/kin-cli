@@ -16,7 +16,7 @@ use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_cli_secrets::QuietRead;
 
-use crate::config::{Config, Settings};
+use crate::config::Config;
 use crate::session::BIN;
 
 /// The `profiles` command's view of kin.
@@ -82,14 +82,7 @@ impl ProfileHost for Host<'_> {
                 self.keychain.delete(account)?;
                 // The top-level settings were that sign-in's; no profile
                 // reads them once it is gone.
-                // Checked again under the lock: only while this profile
-                // still owns that sign-in.
-                crate::config::update(self.config, |cfg| {
-                    if cfg.profiles.legacy_credential(name) == Some(account) {
-                        cfg.legacy = Settings::default();
-                    }
-                    Ok(())
-                })?;
+                crate::config::forget_pre_profiles(self.config, name, account)?;
             }
             None => {
                 let moved = self.vault.remove_profile(name.as_str())?;

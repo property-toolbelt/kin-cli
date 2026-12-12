@@ -53,6 +53,11 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
   changed nothing. A `kin` from before 0.3.0 does not take the lock.
 - `auth logout --forget` and `profiles rename|remove` refuse (exit 1) to overwrite a change
   another command made to the same profile while they ran. Run them again to finish.
+- `auth logout --forget` clears a profile with no `username` too. On the adopted profile, it
+  and `profiles remove` also delete `config.json.pre-profiles`, which names the same login.
+- A `kin` command or `auth status --verify` that finishes after an `auth logout` no longer puts
+  the session back.
+- `profiles add` says so when a sign-in from before profiles is still in no profile.
 - cli-common v0.50.0, up from v0.29.0.
 
 ### Rolling back
@@ -61,7 +66,7 @@ A 0.3.0 config is not one 0.2.x can use: 0.2.x reads only the top-level settings
 0.3.0 moves the adopted profile's under it on the first change (`config set|unset`, or
 `auth login --username|--channel`). That write first copies the file as it was to
 `config.json.pre-profiles` beside it, once. To go back to 0.2.x, install it and restore
-that copy over `config.json`. The adopted sign-in's keychain item never moved, so 0.2.x
+that copy over `config.json`. (There is no copy once the adopted profile was forgotten or removed.) The adopted sign-in's keychain item never moved, so 0.2.x
 finds it. 0.2.x ignores the `profiles` table, so the vault-kept bundles of profiles added
 since are not reachable from it; they stay in `~/.config/kin/vault/` for 0.3.0.
 

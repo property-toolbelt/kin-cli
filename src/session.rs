@@ -102,11 +102,17 @@ pub fn resolve_password(ctx: &Ctx) -> Result<Option<Secret>, CliError> {
 /// The configured mailbox, if any: `gro:<profile>` reads that gro
 /// profile's Gmail. Plain `gro` is a usage error: gro has no default
 /// profile, so it names no mailbox.
-pub fn mailbox(cfg: &Settings) -> Result<Option<GroMailbox>, CliError> {
+/// `command` is the profile's `kin --profile <NAME>`, for the error's remedy.
+pub fn mailbox(cfg: &Settings, command: &str) -> Result<Option<GroMailbox>, CliError> {
     let Some(setting) = cfg.mailbox.as_deref() else {
         return Ok(None);
     };
-    match parse_mailbox(setting)? {
+    let parsed = parse_mailbox(setting).map_err(|e| {
+        e.with_remedy(format!(
+            "`{command} config set mailbox gro:<gro profile>`, or `{command} config unset mailbox`"
+        ))
+    })?;
+    match parsed {
         MailboxSetting::None => Ok(None),
         MailboxSetting::Gro(p) => Ok(Some(GroMailbox::new().profile(p)?)),
     }
@@ -128,7 +134,7 @@ pub fn login(ctx: &Ctx, password: Option<Secret>, code: Option<&OtpCode>) -> Res
         slot: &ctx.slot,
         account: &ctx.account,
     };
-    let gro = mailbox(ctx.cfg)?;
+    let gro = mailbox(ctx.cfg, &ctx.command())?;
     // Its messages name `<bin> auth login --code <CODE>`; this profile's.
     let command = ctx.command();
     let mut flow = OtpLogin::new(&command, &transport, &slot)
@@ -292,11 +298,15 @@ impl<'a> Portal<'a> {
         }
     }
 
-    /// Write the (rotated) session back to the keychain bundle.
+    /// Write the (rotated) session back to the profile's bundle. A session
+    /// this command only replayed is not written once the bundle no longer
+    /// holds one: an `auth logout` ran meanwhile, and stays done.
     pub fn save(&self) -> Result<(), CliError> {
         let jar = self.http.jar.clone();
         bundle::update(self.ctx.store, &self.ctx.slot, &self.ctx.account, |b| {
-            b.jar = Some(jar)
+            if self.relogged || b.jar.is_some() {
+                b.jar = Some(jar);
+            }
         })
     }
 
@@ -350,20 +360,66 @@ mod tests {
     #[test]
     fn mailbox_settings_resolve_and_plain_gro_is_refused() {
         let mut cfg = Settings::default();
-        assert!(mailbox(&cfg).unwrap().is_none());
+        assert!(mailbox(&cfg, "kin --profile work").unwrap().is_none());
         cfg.mailbox = Some("none".into());
-        assert!(mailbox(&cfg).unwrap().is_none());
+        assert!(mailbox(&cfg, "kin --profile work").unwrap().is_none());
         cfg.mailbox = Some("gro:work".into());
-        let gro = mailbox(&cfg).unwrap().expect("a gro mailbox");
+        let gro = mailbox(&cfg, "kin --profile work")
+            .unwrap()
+            .expect("a gro mailbox");
         // A mailbox with no gro profile fails its preflight; this one has one.
         pk_cli_auth::otp::Mailbox::preflight(&gro).unwrap();
         for bad in ["gro", "imap"] {
             cfg.mailbox = Some(bad.into());
-            match mailbox(&cfg) {
-                Err(e) => assert_eq!(e.exit_code(), 2, "{bad}"),
+            match mailbox(&cfg, "kin --profile work") {
+                Err(e) => {
+                    assert_eq!(e.exit_code(), 2, "{bad}");
+                    let text = e.to_string() + e.remedy().unwrap_or_default();
+                    assert!(
+                        text.contains("kin --profile work config set mailbox"),
+                        "{text}"
+                    );
+                }
                 Ok(_) => panic!("`{bad}` is a usage error"),
             }
         }
+    }
+
+    /// A read that finishes after an `auth logout` does not put the session back.
+    #[test]
+    fn a_replayed_session_is_not_stored_again_after_a_logout() {
+        let store = bundle::MemVault::default();
+        let cfg = Settings::default();
+        let slot = Slot::Vault("work/bundle".into());
+        let ctx = Ctx {
+            store: &store,
+            cfg: &cfg,
+            account: "pat@example.com".into(),
+            slot: slot.clone(),
+            profile: ProfileName::parse("work").unwrap(),
+            verbose: false,
+            quiet: true,
+            interactive: false,
+        };
+        let mut jar = Jar::new();
+        jar.set_cookie("_bright-policy_session=dummy");
+        let keep = |jar: Option<Jar>| {
+            bundle::update(&store, &slot, &ctx.account, |b| b.jar = jar).unwrap()
+        };
+        keep(Some(jar.clone()));
+        let mut portal = Portal::open(&ctx).unwrap();
+        // Still signed in: the session is written back.
+        portal.save().unwrap();
+        assert!(store.load(&slot).unwrap().is_some());
+
+        keep(None);
+        portal.save().unwrap();
+        assert!(store.load(&slot).unwrap().is_none());
+
+        // One this command signed in itself is stored.
+        portal.relogged = true;
+        portal.save().unwrap();
+        assert!(store.load(&slot).unwrap().is_some());
     }
 
     #[test]
