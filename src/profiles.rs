@@ -2,8 +2,8 @@
 //! `pk_cli_config::profile::command::run`.
 //!
 //! A profile signed in since profiles existed keeps its bundle in kin's vault
-//! as `<profile>/bundle`; `rename` and `remove` move or delete those entries
-//! (file writes, no new keychain item). The profile that adopted the sign-in
+//! as `<storage name>/bundle`; `remove` deletes that entry, and `rename` moves
+//! nothing, since the storage name stays. The profile that adopted the sign-in
 //! from before profiles keeps reading the keychain item it always used
 //! (service `piekstra.kin`, account = the Kin login email): `rename` leaves it
 //! where it is, and `remove` deletes it and the top-level settings that went
@@ -97,6 +97,10 @@ impl ProfileHost for Host<'_> {
     /// cannot list an item an adopted profile left.
     fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
         vault_leftovers(self.vault, args, &[], found)
+    }
+
+    fn leftovers_failure(&self, e: CliError) -> CliError {
+        crate::bundle::with_commands(e, &format!("{BIN} --profile <NAME>"))
     }
 
     fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
@@ -316,24 +320,9 @@ mod tests {
     /// given keeps a profile.
     #[test]
     fn a_remove_needs_no_vault_key() {
-        use pk_cli_core::Reason;
-        struct Refusing(Option<CliError>);
-        impl KeyStore for Refusing {
-            fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
-                self.0.clone().map_or(Ok(None), Err)
-            }
-            fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
-                panic!("a key was made")
-            }
-            fn delete(&self, _: &str) -> Result<bool, CliError> {
-                panic!("the key was deleted")
-            }
-        }
-        for keys in [
-            None,
-            Some(CliError::Keychain("denied".into())),
-            Some(CliError::Auth("not answered".into()).because(Reason::CredentialUnreadable)),
-        ] {
+        use pk_cli_auth::vault::Refusal;
+        // `None`: the key is gone.
+        for how in Refusal::ALL.map(Some).into_iter().chain([None]) {
             let w = World::new(serde_json::json!({}));
             w.run(add("work")).unwrap();
             w.run(add("home")).unwrap();
@@ -341,7 +330,12 @@ mod tests {
             for entry in [&work, &home] {
                 w.vault.put(entry, &Secret::new("{}")).unwrap();
             }
-            let vault = Vault::new(Refusing(keys), w.vault.dir());
+            let keys = w.vault_keys.clone();
+            match how {
+                Some(how) => keys.refuse(how),
+                None => keys.forget(),
+            }
+            let vault = Vault::new(keys.clone(), w.vault.dir());
             let lock = || Ok(RefreshLock::at(w.root.join("lock/refresh.lock")));
             let host = Host {
                 lock: &lock,
@@ -355,6 +349,7 @@ mod tests {
                 force: true,
             };
             run(&remove, &host, &CommonArgs::default()).unwrap();
+            keys.reconnect();
             assert_eq!(w.names(), ["home"]);
             assert!(!w.vault.contains(&work).unwrap());
             assert!(w.vault.contains(&home).unwrap());

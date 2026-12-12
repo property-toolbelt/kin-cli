@@ -265,7 +265,7 @@ fn unread(e: &CliError, name: &ProfileName) -> CliError {
     let command = format!("{BIN} --profile {name}");
     match e.reason() {
         // A dialog is open or was denied: no new sign-in helps.
-        Some(Reason::CredentialUnreadable) => CliError::Other(
+        Some(Reason::KeyNotRead) => CliError::Other(
             "the keychain has not let this server read the stored session: ask the user to \
              answer its dialog on this server's computer with Always Allow, then call again"
                 .into(),

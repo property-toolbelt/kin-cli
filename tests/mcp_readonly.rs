@@ -518,7 +518,7 @@ fn an_unread_session_says_what_to_do_for_this_profile() {
     let (tools, stub, vault) = signed_in(Arc::new(|_, target| fixtures(target)));
     let secret = || CliError::Auth("someone@example.com".into());
     for (reason, says) in [
-        (Reason::CredentialUnreadable, "answer its dialog"),
+        (Reason::KeyNotRead, "answer its dialog"),
         (Reason::KeychainUnreachable, "restart the MCP server"),
         (bundle::UNREADABLE, "`kin --profile home auth login`"),
     ] {

@@ -22,13 +22,21 @@ item is renamed.
   started for. With another one set meanwhile, `auth login` and `auth set-credential` exit 3
   (reason `account_mismatch`) with nothing stored, and a read prints what it read and stores
   nothing. Before, it replaced the other login's password.
-- `auth logout` signs out at Kin every session it deletes, also one that another command stored
-  while it ran.
+- Fixed: `auth logout --forget` could delete a session without signing it out at Kin: one that
+  another command stored while the first was being signed out. It was then live at Kin with
+  nothing left here to end it. Every version before this has the fault. `auth logout` now signs out
+  each session it deletes, also when it cannot have the lock in time (exit 5, reason
+  `deleted_lock_held`; run it again).
+- `auth login` and `auth set-credential` check that the sign-in could be stored before they read a
+  password or send a code. A keychain dialog that is denied or not answered stops them there.
+- The reason of a keychain that did not give the key is `key_not_read`, also in `auth login`. It was
+  missing for a denied dialog and `credential_unreadable` for one nobody answered.
+- `kin profiles leftovers` with the vault's key lost names the command that mends it.
 - `kin mcp` acts for the profile it was started for, also after a rename, and never for another
   profile that gets its name.
 - Messages name the profile as it is called when they are printed.
 - `profiles add`, `adopt` and `rename` refuse the name `drive` (exit 2).
-- cli-common v0.55.0, up from v0.51.0.
+- cli-common v0.56.0, up from v0.51.0.
 
 ### Going back to 0.3.0
 

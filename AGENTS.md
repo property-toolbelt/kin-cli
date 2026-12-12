@@ -3,7 +3,7 @@
 `kin` is a read-only CLI for the Kin Insurance customer portal
 (`app.kin.com`): policies, coverages and deductibles, documents, payments.
 It conforms to the piekstra-cli/1 spec and is built on the `pk-cli-*` crates
-from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.55.0**.
+from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.56.0**.
 
 ## Layout
 
@@ -49,10 +49,12 @@ started without one is a usage error naming the flag and the profiles.
 - Every write of a bundle goes through `bundle::Guarded`: under the refresh
   lock, and only while the profile is there and still for the login the command
   started for (`GONE`, `ACCOUNT_MISMATCH`). `auth logout` ends at Kin every
-  session it deletes (`Portal::sign_out`).
+  session it deletes, through cli-common's `SignOut` (`session::sign_out`).
 - Only `bundle::is_lost` (a key that is gone, a bundle that does not read)
   counts as a lost sign-in. A key that was not given, with the dialog denied or
-  not answered, stops the command with nothing changed.
+  not answered (`Reason::KeyNotRead`), stops the command with nothing changed.
+  `auth login` and `auth set-credential` ask first whether the result could be
+  stored (`Store::before_signin`).
 - A bundle names the login email it belongs to (`Bundle::account`; one
   from before profiles belongs to the email its keychain item is named
   after). A profile whose username changed never reads, sends or removes the

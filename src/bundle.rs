@@ -2,7 +2,7 @@
 //!
 //! The password, the portal session and a login parked while it waits for
 //! its one-time code are one JSON value, kept where the profile's
-//! [`Slot`] says: the vault entry `<profile>/bundle` (`~/.config/kin/vault/`,
+//! [`Slot`] says: the vault entry `<storage name>/bundle` (`~/.config/kin/vault/`,
 //! under the vault's one keychain key), or, for the profile that adopted the
 //! sign-in from before profiles, the keychain item it always used (service
 //! `piekstra.kin`, account = the Kin login email), so that item's Always
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use pk_cli_auth::otp::{ParkedLogin, ParkingSlot};
 use pk_cli_auth::profile::Slot;
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_auth::vault::{KeyStore, Vault, KEY_UNUSABLE, REMEDY_DELETE_ENTRY};
+use pk_cli_auth::vault::{Held, KeyStore, Vault, KEY_UNUSABLE, REMEDY_DELETE_ENTRY};
 use pk_cli_config::profile::StoredProfile;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, Reason};
@@ -127,7 +127,7 @@ pub fn with_commands(e: CliError, command: &str) -> CliError {
     }
 }
 
-/// The vault entry, under `<profile>/`, a profile's bundle is kept in.
+/// The vault entry, under `<storage name>/`, a profile's bundle is kept in.
 pub const ENTRY: &str = "bundle";
 
 /// Where bundles live: the vault or the adopted keychain item in the binary,
@@ -185,6 +185,26 @@ impl Store {
                 SERVER_WAIT,
             )),
         })
+    }
+
+    /// What is in `slot`: nothing, a bundle, or one that is lost ([`is_lost`]). An
+    /// error is the keychain's not having given it.
+    pub fn held(&self, slot: &Slot) -> Result<Held<Bundle>, CliError> {
+        match self.load(slot) {
+            Ok(None) => Ok(Held::Nothing),
+            Ok(Some(bundle)) => Ok(Held::Is(bundle)),
+            Err(e) if is_lost(&e) => Ok(Held::Lost(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a sign-in to `slot` could be stored, before a password is read or
+    /// a code is sent.
+    pub fn before_signin(&self, slot: &Slot) -> Result<(), CliError> {
+        match slot {
+            Slot::Vault(_) => self.vault.before_signin(),
+            Slot::Keychain(_) => self.keychain.reach().failure().map_or(Ok(()), Err),
+        }
     }
 
     /// `auth logout --forget`: delete the bundle in `slot`, and the vault's key
@@ -291,7 +311,7 @@ impl BoundedItem {
 /// The reason is the one the vault gives for the same.
 fn unanswered() -> CliError {
     CliError::Auth("the keychain has not yet answered whether kin may read its item".into())
-        .because(Reason::CredentialUnreadable)
+        .because(Reason::KeyNotRead)
         .with_remedy("answer the keychain dialog, choosing Always Allow, then try again")
 }
 
@@ -420,7 +440,7 @@ pub struct Guarded<'a> {
 }
 
 impl Guarded<'_> {
-    fn check(&self) -> Result<(), CliError> {
+    pub(crate) fn check(&self) -> Result<(), CliError> {
         let cfg: Config = self.config.load()?;
         let name = (cfg.profiles.holder(&self.profile)).map_err(|e| e.because(GONE))?;
         let now = cfg.settings(&name)?.username;
@@ -549,7 +569,7 @@ mod tests {
                 // Never used: the profile's bundle is in the vault.
                 store: Store::new(CredentialStore::new("piekstra.kin.hermetic-tests"), vault),
                 config: &self.config,
-                lock: RefreshLock::at(self.dir.join("refresh.lock")),
+                lock: RefreshLock::for_test(),
                 profile: cfg.profiles.stored(&name_of("work")).unwrap(),
                 account: Some(ME.into()),
                 held: Cell::default(),
@@ -598,38 +618,81 @@ mod tests {
         std::fs::remove_dir_all(&w.dir).unwrap();
     }
 
+    /// Every session a logout deletes is ended, also one stored meanwhile. The
+    /// password stays without `--forget`. Another login's bundle, and one whose
+    /// key was not given, are not touched.
+    #[test]
+    fn a_logout_ends_every_session_it_deletes() {
+        use pk_cli_auth::vault::Refusal;
+        let jar = |value: &str| {
+            let mut jar = Jar::new();
+            jar.set_cookie(&format!("{}={value}", crate::jar::SESSION_COOKIE));
+            jar
+        };
+        for forget in [false, true] {
+            let w = World::new(&format!("logout-{forget}"));
+            let (store, slot) = w.store(w.keys.clone());
+            store_password(&store, &slot, ME, "kept".into()).unwrap();
+            let sign_in = |value: &str| {
+                let jar = jar(value);
+                update(&store.store, &slot, ME, |b| b.jar = Some(jar)).unwrap()
+            };
+            sign_in("first");
+            let ended = RefCell::new(Vec::new());
+            let end = |jar: &Jar| {
+                if ended.borrow().is_empty() {
+                    sign_in("second");
+                }
+                ended.borrow_mut().push(jar.clone());
+                true
+            };
+            for how in Refusal::ALL {
+                w.keys.refuse(how);
+                let (fresh, _) = w.store(w.keys.clone());
+                let e = crate::session::sign_out(&fresh, &slot, ME, forget, &end).unwrap_err();
+                assert!(e.key_not_given(), "{how:?}: {e}");
+                w.keys.reconnect();
+            }
+            assert!(crate::session::sign_out(&store, &slot, ME, forget, &end).unwrap());
+            assert!(ended.take() == [jar("first"), jar("second")]);
+            let left = load(&store, &slot, ME).unwrap();
+            assert_eq!(left.is_none(), forget);
+            assert!(left.is_none_or(|b| b.jar.is_none() && b.password.is_some()));
+
+            // Another login's by now.
+            let theirs = jar("theirs");
+            update(&store.store, &slot, "new@example.com", |b| {
+                b.jar = Some(theirs)
+            })
+            .unwrap();
+            if !forget {
+                crate::session::sign_out(&store, &slot, ME, forget, &|_| panic!("ended")).unwrap();
+                assert!(load(&store, &slot, "new@example.com").unwrap().is_some());
+            }
+            std::fs::remove_dir_all(&w.dir).unwrap();
+        }
+    }
+
     /// A key that was not given is not lost: a logout and a new sign-in stop
     /// there, and what is stored stays.
     #[test]
     fn a_key_that_is_not_given_is_not_a_lost_sign_in() {
-        struct Refusing(CliError);
-        impl KeyStore for Refusing {
-            fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
-                Err(self.0.clone())
-            }
-            fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
-                Err(self.0.clone())
-            }
-            fn delete(&self, _: &str) -> Result<bool, CliError> {
-                Err(self.0.clone())
-            }
-        }
+        use pk_cli_auth::vault::Refusal;
         let w = World::new("refused");
         let (given, slot) = w.store(w.keys.clone());
         store_password(&given, &slot, ME, "kept".into()).unwrap();
-        for refused in [
-            CliError::Keychain("denied".into()),
-            CliError::Auth("not answered".into()).because(Reason::CredentialUnreadable),
-            CliError::Upstream("not reached".into()).because(Reason::KeychainUnreachable),
-        ] {
-            let code = refused.exit_code();
-            let (store, slot) = w.store(Refusing(refused));
-            // What `auth logout` opens its session with.
-            let e = load(&store, &slot, ME).unwrap_err();
-            assert_eq!(e.exit_code(), code);
-            assert!(!is_lost(&e), "{e}");
+        for how in Refusal::ALL.map(Some).into_iter().chain([None]) {
+            match how {
+                Some(how) => w.keys.refuse(how),
+                None => w.keys.cut_off(),
+            }
+            let (store, slot) = w.store(w.keys.clone());
+            let e = store.store.before_signin(&slot).unwrap_err();
+            assert!(e.key_not_given(), "{how:?}: {e}");
+            assert!(store.store.held(&slot).unwrap_err().key_not_given());
             let e = store_password(&store, &slot, ME, "new".into()).unwrap_err();
-            assert_eq!(e.exit_code(), code);
+            assert!(e.key_not_given(), "{how:?}: {e}");
+            w.keys.reconnect();
         }
         let kept = load(&given, &slot, ME).unwrap().unwrap().password;
         assert_eq!(kept.as_deref(), Some("kept"));
@@ -930,7 +993,7 @@ mod tests {
         let item = BoundedItem::new(keychain.clone(), wait);
         for _ in 0..3 {
             let e = item.get(EMAIL).unwrap_err();
-            assert_eq!(e.reason(), Some(Reason::CredentialUnreadable));
+            assert_eq!(e.reason(), Some(Reason::KeyNotRead));
         }
         assert_eq!(keychain.reads(), 1, "one dialog, however many calls");
         press.send(()).unwrap();

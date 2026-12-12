@@ -1,7 +1,7 @@
 //! `kin` — read-only CLI for the Kin Insurance customer portal
 //! (conforms to piekstra-cli/1).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::io::Write;
 use std::sync::OnceLock;
 
@@ -387,6 +387,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             }
             let account = session::account(&p.settings, &name, None)?;
             let creds = guarded(store, &p)?;
+            creds.store.before_signin(&p.slot)?;
             let c = ctx(cli, &p, store, &creds, account);
 
             if let Some(code) = code {
@@ -477,46 +478,34 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 return Ok(());
             }
             let creds = guarded(store, &p)?;
-            let remote = match account {
-                Some(account) => {
-                    let c = ctx(cli, &p, store, &creds, account);
-                    let out = Portal::open(&c).and_then(|mut portal| portal.sign_out());
-                    match out {
-                        // No session to end at Kin; what is left still goes.
-                        Err(e) if args.forget && bundle::is_lost(&e) => false,
-                        out => out?,
-                    }
-                }
-                None => false,
+            let end = |jar: &Jar| {
+                kin::client::Http::new(jar.clone(), cli.common.verbose)
+                    .is_ok_and(|mut http| session::end(&mut http))
             };
+            // Without a login there is no session of it, and `--forget` still
+            // removes what is there.
+            let account = account.unwrap_or_default();
+            let sign_out = || session::sign_out(&creds, &p.slot, &account, args.forget, &end);
             let mut token_removed = None;
-            let left = RefCell::new(Vec::new());
-            if args.forget {
-                // Signing out took a while: a sign-in another command stored
-                // meanwhile is not this command's to delete. This profile's
-                // settings only: the others are other logins. The profile
-                // stays, empty; `kin profiles remove` drops the name.
-                token_removed = Some(config::forget_login(store, &p.stored, &p.settings, || {
-                    creds.lock.forget(|| {
-                        // One stored since the sign-out above is ended as well.
-                        let login = p.settings.username.as_deref();
-                        let stored = login.map(|a| bundle::load(&creds.store, &p.slot, a));
-                        if let Some(Ok(Some(b))) = stored {
-                            left.borrow_mut().extend(b.jar.filter(Jar::has_session));
-                        }
-                        creds.store.forget(&p.slot)
+            let remote = if args.forget {
+                // Only while the settings are those this command read: a sign-in
+                // another command stored meanwhile is not this command's to
+                // delete. This profile's alone: the others are other logins. The
+                // profile stays, empty; `kin profiles remove` drops the name.
+                let (remote, removed) =
+                    config::forget_login(store, &p.stored, &p.settings, || {
+                        let remote = sign_out()?;
+                        // So the next server to start cannot reuse it. A running
+                        // server read the token at its start and keeps it in
+                        // memory, and the variable is beyond this command: the
+                        // message says what those take.
+                        Ok((remote, keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?))
                     })?;
-                    // So the next server to start cannot reuse it. A running
-                    // server read the token at its start and keeps it in memory,
-                    // and the variable is beyond this command: the message says
-                    // what those take.
-                    keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)
-                })?);
-            }
-            for jar in left.take() {
-                let mut http = kin::client::Http::new(jar, cli.common.verbose)?;
-                session::end(&mut http);
-            }
+                token_removed = Some(removed);
+                remote
+            } else {
+                sign_out()?
+            };
             if !cli.common.quiet {
                 eprintln!(
                     "{}{}",
@@ -542,6 +531,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let p = profile(cli, store)?;
             let account = session::account(&p.settings, &p.name, None)?;
             let creds = guarded(store, &p)?;
+            creds.store.before_signin(&p.slot)?;
             // Not read with --overwrite, which also replaces one that does not read.
             if !args.overwrite
                 && bundle::load(&creds, &p.slot, &account)?
