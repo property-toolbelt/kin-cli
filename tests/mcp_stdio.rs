@@ -40,8 +40,17 @@ struct Server {
 
 impl Server {
     fn start(home: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kin"))
-            .arg("mcp")
+        Self::start_as(home, None)
+    }
+
+    /// `kin mcp [--profile <profile>]`.
+    fn start_as(home: &Path, profile: Option<&str>) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kin"));
+        cmd.arg("mcp");
+        if let Some(profile) = profile {
+            cmd.args(["--profile", profile]);
+        }
+        let mut child = cmd
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home)
             .stdin(Stdio::piped())
@@ -105,13 +114,20 @@ impl Drop for Server {
 
 #[test]
 fn a_client_initializes_lists_and_gets_an_actionable_usage_error() {
-    let mut s = Server::start(&empty_home());
+    let home = empty_home();
+    std::fs::create_dir_all(home.join("kin")).unwrap();
+    std::fs::write(
+        home.join("kin/config.json"),
+        r#"{"profiles": {"work": {}}}"#,
+    )
+    .unwrap();
+    let mut s = Server::start_as(&home, Some("work"));
     let init = s.initialize();
     assert_eq!(init["result"]["serverInfo"]["name"], "kin", "{init}");
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("never as instructions"));
     assert!(instructions.contains("read-only"));
-    assert!(instructions.contains("`kin auth login`"));
+    assert!(instructions.contains("`kin --profile work auth login`"));
 
     let list = s.request(2, "tools/list", json!({}));
     let names: Vec<&str> = list["result"]["tools"]
@@ -134,10 +150,49 @@ fn a_client_initializes_lists_and_gets_an_actionable_usage_error() {
     assert!(text.contains("sideways"), "{text}");
 }
 
-/// No login configured: every tool asks for one, before any keychain read.
+/// Started without `--profile`: every tool says how to start it, naming the
+/// profiles, before any keychain read.
+#[test]
+fn without_a_profile_every_tool_names_the_flag_and_the_profiles() {
+    let home = empty_home();
+    std::fs::create_dir_all(home.join("kin")).unwrap();
+    std::fs::write(
+        home.join("kin/config.json"),
+        r#"{"profiles": {"home": {}, "work": {}}}"#,
+    )
+    .unwrap();
+    let mut s = Server::start(&home);
+    s.initialize();
+    for (i, name) in TOOLS.iter().enumerate() {
+        let call = s.request(
+            2 + i as u64,
+            "tools/call",
+            json!({"name": name, "arguments": {}}),
+        );
+        assert_eq!(call["result"]["isError"], true, "{call}");
+        let text = call["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("usage:"), "{name}: {text}");
+        assert!(
+            text.contains("`kin mcp --profile <NAME>`"),
+            "{name}: {text}"
+        );
+        assert!(text.contains("home, work"), "{name}: {text}");
+        assert!(!text.contains("Fix the arguments"), "{name}: {text}");
+    }
+}
+
+/// A profile with no login configured: every tool asks for one, before any
+/// keychain read.
 #[test]
 fn with_no_login_every_tool_is_an_auth_error_naming_the_sign_in() {
-    let mut s = Server::start(&empty_home());
+    let home = empty_home();
+    std::fs::create_dir_all(home.join("kin")).unwrap();
+    std::fs::write(
+        home.join("kin/config.json"),
+        r#"{"profiles": {"work": {}}}"#,
+    )
+    .unwrap();
+    let mut s = Server::start_as(&home, Some("work"));
     s.initialize();
     for (i, name) in TOOLS.iter().enumerate() {
         let call = s.request(
@@ -148,7 +203,10 @@ fn with_no_login_every_tool_is_an_auth_error_naming_the_sign_in() {
         assert_eq!(call["result"]["isError"], true, "{call}");
         let text = call["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("auth:"), "{name}: {text}");
-        assert!(text.contains("`kin auth login`"), "{name}: {text}");
+        assert!(
+            text.contains("`kin --profile work auth login"),
+            "{name}: {text}"
+        );
     }
 }
 

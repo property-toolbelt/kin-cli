@@ -10,4 +10,5 @@ pub mod dto;
 pub mod jar;
 pub mod mcp;
 pub mod parse;
+pub mod profiles;
 pub mod session;

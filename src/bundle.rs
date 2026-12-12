@@ -1,8 +1,12 @@
-//! Everything `kin` keeps secret, as one keychain item.
+//! Everything `kin` keeps secret for one profile, as one bundle.
 //!
 //! The password, the portal session and a login parked while it waits for
-//! its one-time code are one JSON item under service `piekstra.kin`, account
-//! = the Kin login email. One item, not three, because on macOS every item a
+//! its one-time code are one JSON value, kept where the profile's
+//! [`Slot`] says: the vault entry `<profile>/bundle` (`~/.config/kin/vault/`,
+//! under the vault's one keychain key), or, for the profile that adopted the
+//! sign-in from before profiles, the keychain item it always used (service
+//! `piekstra.kin`, account = the Kin login email), so that item's Always
+//! Allow carries over. One value, not three, because on macOS every item a
 //! freshly built binary reads is its own permission prompt (SPEC §1.7).
 //!
 //! Two views over the bundle plug it into the shared crates:
@@ -11,17 +15,29 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use pk_cli_auth::otp::{ParkedLogin, ParkingSlot};
-use pk_cli_core::CliError;
+use pk_cli_auth::profile::Slot;
+use pk_cli_auth::vault::{KeyStore, Vault, KEY_UNUSABLE, REMEDY_DELETE_ENTRY};
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::{CredentialStore, KeychainRead, Secret};
 use serde::{Deserialize, Serialize};
 
+use crate::config::normalize_email;
 use crate::jar::Jar;
 
-/// The keychain item's contents.
+/// A profile's bundle.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Bundle {
+    /// The Kin login email the bundle belongs to. A profile's username can
+    /// change, and its slot does not, so a bundle is used only for the login
+    /// it names. A bundle written before profiles has none: it belongs to the
+    /// email its keychain item is named after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +49,7 @@ pub struct Bundle {
 impl std::fmt::Debug for Bundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Bundle")
+            .field("account", &self.account)
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("jar", &self.jar)
             .field("parked", &self.parked)
@@ -48,89 +65,335 @@ impl Bundle {
     pub fn has_session(&self) -> bool {
         self.jar.as_ref().is_some_and(Jar::has_session)
     }
+
+    /// Whether this bundle, kept in `slot`, is login `account`'s. Emails are
+    /// compared normalized (`config::normalize_email`), so a bundle stored
+    /// under another case of the same email, before or since normalizing, is
+    /// still that login's. The keychain item's own name is never changed.
+    pub fn belongs_to(&self, slot: &Slot, account: &str) -> bool {
+        let same = |a: &str| normalize_email(a) == normalize_email(account);
+        match (&self.account, slot) {
+            (Some(owner), _) => same(owner),
+            (None, Slot::Keychain(item)) => same(item),
+            (None, Slot::Vault(_)) => false,
+        }
+    }
 }
 
-/// Where bundles live: the OS keychain in the binary, a map in tests.
-pub trait Vault {
+/// Login `account`'s bundle in `slot`: `None` when there is none, or when the
+/// one there is another login's (the profile's username changed since).
+pub fn load(
+    store: &dyn BundleStore,
+    slot: &Slot,
+    account: &str,
+) -> Result<Option<Bundle>, CliError> {
+    Ok(store
+        .load(slot)?
+        .filter(|bundle| bundle.belongs_to(slot, account)))
+}
+
+/// The reason of a stored bundle that is there and does not read: its vault
+/// entry does not decrypt, or what it holds is not a bundle. The next sign-in
+/// replaces it ([`store_password`]).
+pub const UNREADABLE: Reason = Reason::Provider("stored_sign_in_unreadable");
+
+/// Says nothing of what is stored or whose it is.
+fn unreadable() -> CliError {
+    CliError::Other("the stored sign-in is damaged and cannot be read".into()).because(UNREADABLE)
+}
+
+/// Whether `e` says that what is stored can never be read again: a damaged
+/// bundle, or a vault whose key is gone. Not a keychain that has yet to answer.
+pub fn is_lost(e: &CliError) -> bool {
+    matches!(e.reason(), Some(r) if r == UNREADABLE || r == KEY_UNUSABLE)
+}
+
+/// Give an error about a lost sign-in the commands that mend it. `command` is
+/// the profile's `kin --profile <NAME>`.
+pub fn with_commands(e: CliError, command: &str) -> CliError {
+    match e.reason() {
+        Some(r) if r == UNREADABLE => e.with_remedy(format!(
+            "run `{command} auth login`, which signs in again and replaces it"
+        )),
+        // No entry is written either until the last one is gone.
+        Some(r) if r == KEY_UNUSABLE => e.with_remedy(format!(
+            "run `{command} auth logout --forget`, and the same for every other profile but one \
+             made by `kin profiles adopt` (it is not in the vault), then sign in again"
+        )),
+        _ => e,
+    }
+}
+
+/// The vault entry, under `<profile>/`, a profile's bundle is kept in.
+pub const ENTRY: &str = "bundle";
+
+/// Where bundles live: the vault or the adopted keychain item in the binary,
+/// a map in tests.
+pub trait BundleStore {
     fn service(&self) -> &str;
-    fn load(&self, account: &str) -> Result<Option<Bundle>, CliError>;
-    fn save(&self, account: &str, bundle: &Bundle) -> Result<(), CliError>;
-    fn delete(&self, account: &str) -> Result<bool, CliError>;
+    fn load(&self, slot: &Slot) -> Result<Option<Bundle>, CliError>;
+    fn save(&self, slot: &Slot, bundle: &Bundle) -> Result<(), CliError>;
+    fn delete(&self, slot: &Slot) -> Result<bool, CliError>;
 }
 
-impl Vault for CredentialStore {
+/// The binary's store: the keychain service `piekstra.kin` for the adopted
+/// item, and the vault for every other profile.
+pub struct Store {
+    pub keychain: CredentialStore,
+    pub vault: Vault,
+    /// Reads of the adopted item that give up, for a server.
+    bounded: Option<BoundedItem>,
+}
+
+/// How long a server waits for the keychain to answer one read.
+const SERVER_WAIT: Duration = Duration::from_secs(20);
+
+impl Store {
+    pub fn new(keychain: CredentialStore, vault: Vault) -> Self {
+        Store {
+            keychain,
+            vault,
+            bounded: None,
+        }
+    }
+
+    pub fn for_binary(bin: &str) -> Result<Self, CliError> {
+        Ok(Self::new(
+            CredentialStore::for_binary(bin),
+            Vault::for_binary(bin)?,
+        ))
+    }
+
+    /// [`for_binary`](Self::for_binary) for a server nobody may be watching: a
+    /// keychain read that raises a dialog fails after [`SERVER_WAIT`] instead
+    /// of blocking the call, and while it is open no call raises another. Make
+    /// one for the process: its vault reads the key once and keeps it.
+    pub fn for_server(bin: &str) -> Result<Self, CliError> {
+        Ok(Store {
+            keychain: CredentialStore::for_binary(bin),
+            vault: Vault::for_binary(bin)?.bound_key_reads(SERVER_WAIT),
+            bounded: Some(BoundedItem::new(
+                CredentialStore::for_binary(bin),
+                SERVER_WAIT,
+            )),
+        })
+    }
+
+    /// `auth logout --forget`: delete the bundle in `slot`, and the vault's key
+    /// with the last entry. An entry no profile names (an unfinished rename's)
+    /// still needs the key, so the vault itself decides, under its lock.
+    pub fn forget(&self, slot: &Slot) -> Result<(), CliError> {
+        slot.delete(&self.keychain, &self.vault)?;
+        if matches!(slot, Slot::Vault(_)) {
+            self.vault.clear_if_empty()?;
+        }
+        Ok(())
+    }
+}
+
+impl BundleStore for Store {
     fn service(&self) -> &str {
-        CredentialStore::service(self)
+        self.keychain.service()
     }
-    fn load(&self, account: &str) -> Result<Option<Bundle>, CliError> {
-        self.get_json(account)
+    fn load(&self, slot: &Slot) -> Result<Option<Bundle>, CliError> {
+        let stored = match (slot, &self.bounded) {
+            (Slot::Keychain(account), Some(bounded)) => bounded.get(account)?,
+            (Slot::Keychain(account), None) => self.keychain.get(account)?,
+            (Slot::Vault(entry), _) => self.vault.get(entry).map_err(|e| {
+                if e.remedy() == Some(REMEDY_DELETE_ENTRY) {
+                    unreadable()
+                } else {
+                    e
+                }
+            })?,
+        };
+        stored.as_ref().map(decode).transpose()
     }
-    fn save(&self, account: &str, bundle: &Bundle) -> Result<(), CliError> {
-        self.set_json(account, bundle)
+    fn save(&self, slot: &Slot, bundle: &Bundle) -> Result<(), CliError> {
+        slot.set_json(&self.keychain, &self.vault, bundle)
     }
-    fn delete(&self, account: &str) -> Result<bool, CliError> {
-        CredentialStore::delete(self, account)
+    fn delete(&self, slot: &Slot) -> Result<bool, CliError> {
+        slot.delete(&self.keychain, &self.vault)
     }
 }
 
-/// An in-memory vault, for tests: the real keychain is never touched by
+fn decode(stored: &Secret) -> Result<Bundle, CliError> {
+    serde_json::from_str(stored.expose()).map_err(|_| unreadable())
+}
+
+type ItemRead = Result<Option<Secret>, CliError>;
+
+/// A read in the background: the account asked for, and what the keychain
+/// answered with when it did.
+type Waiting = (String, Receiver<(Instant, ItemRead)>);
+
+/// Keychain reads that give up after `wait`, as `Vault::bound_key_reads` holds
+/// the vault's key to: one that has not answered goes on in the background, and
+/// until it does every read fails at once instead of raising another dialog.
+/// Its answer then serves the next read, so one "Allow" is not lost, if that
+/// comes within `wait` of it. An older one is dropped and the item read again:
+/// unlike the vault's key, it changes with every sign-in and logout.
+struct BoundedItem {
+    keys: Arc<dyn KeyStore>,
+    wait: Duration,
+    waiting: Mutex<Option<Waiting>>,
+}
+
+impl BoundedItem {
+    fn new(keys: impl KeyStore + 'static, wait: Duration) -> Self {
+        BoundedItem {
+            keys: Arc::new(keys),
+            wait,
+            waiting: Mutex::new(None),
+        }
+    }
+
+    fn get(&self, account: &str) -> ItemRead {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((asked, answer)) = waiting.take() {
+            match answer.try_recv() {
+                Ok((at, read)) if asked == account && at.elapsed() <= self.wait => return read,
+                Err(TryRecvError::Empty) => {
+                    *waiting = Some((asked, answer));
+                    return Err(unanswered());
+                }
+                // An old answer, another account's, or a read that died: ask anew.
+                Ok(_) | Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        let (tx, answer) = mpsc::channel();
+        let (keys, asked) = (Arc::clone(&self.keys), account.to_string());
+        std::thread::spawn(move || {
+            let read = keys.get(&asked);
+            let _ = tx.send((Instant::now(), read));
+        });
+        match answer.recv_timeout(self.wait) {
+            Ok((_, read)) => read,
+            Err(RecvTimeoutError::Timeout) => {
+                *waiting = Some((account.to_string(), answer));
+                Err(unanswered())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CliError::Keychain(
+                "the keychain read ended without an answer".into(),
+            )),
+        }
+    }
+}
+
+/// The reason is the one the vault gives for the same.
+fn unanswered() -> CliError {
+    CliError::Auth("the keychain has not yet answered whether kin may read its item".into())
+        .because(Reason::CredentialUnreadable)
+        .with_remedy("answer the keychain dialog, choosing Always Allow, then try again")
+}
+
+/// A slot as one map key, for [`MemVault`].
+fn key(slot: &Slot) -> String {
+    match slot {
+        Slot::Keychain(account) => format!("keychain:{account}"),
+        Slot::Vault(entry) => format!("vault:{entry}"),
+    }
+}
+
+/// An in-memory store, for tests: the real keychain is never touched by
 /// `cargo test` (every read from an ad-hoc-signed test binary is a prompt).
 #[derive(Default)]
 pub struct MemVault {
     items: RefCell<BTreeMap<String, String>>,
 }
 
-impl Vault for MemVault {
+impl BundleStore for MemVault {
     fn service(&self) -> &str {
         "piekstra.kin.test"
     }
-    fn load(&self, account: &str) -> Result<Option<Bundle>, CliError> {
+    fn load(&self, slot: &Slot) -> Result<Option<Bundle>, CliError> {
         Ok(self
             .items
             .borrow()
-            .get(account)
+            .get(&key(slot))
             .and_then(|raw| serde_json::from_str(raw).ok()))
     }
-    fn save(&self, account: &str, bundle: &Bundle) -> Result<(), CliError> {
+    fn save(&self, slot: &Slot, bundle: &Bundle) -> Result<(), CliError> {
         let raw = serde_json::to_string(bundle)
             .map_err(|e| CliError::Other(format!("serializing the bundle: {e}")))?;
-        self.items.borrow_mut().insert(account.to_string(), raw);
+        self.items.borrow_mut().insert(key(slot), raw);
         Ok(())
     }
-    fn delete(&self, account: &str) -> Result<bool, CliError> {
-        Ok(self.items.borrow_mut().remove(account).is_some())
+    fn delete(&self, slot: &Slot) -> Result<bool, CliError> {
+        Ok(self.items.borrow_mut().remove(&key(slot)).is_some())
     }
 }
 
-/// Read-modify-write of one account's bundle.
+/// Read-modify-write of login `account`'s bundle in `slot`. Another login's
+/// bundle there is not read from: a change replaces it, and a change that
+/// leaves nothing (a sign-out) leaves it alone.
 pub fn update(
-    vault: &dyn Vault,
+    store: &dyn BundleStore,
+    slot: &Slot,
     account: &str,
     change: impl FnOnce(&mut Bundle),
 ) -> Result<(), CliError> {
-    let mut bundle = vault.load(account)?.unwrap_or_default();
-    change(&mut bundle);
-    if bundle.is_empty() {
-        vault.delete(account)?;
-        Ok(())
-    } else {
-        vault.save(account, &bundle)
+    let stored = store.load(slot)?;
+    apply(store, slot, account, stored, change)
+}
+
+/// Store login `account`'s password, for a sign-in: as [`update`], but a bundle
+/// that does not read ([`UNREADABLE`]) is replaced, so signing in again mends it.
+pub fn store_password(
+    store: &dyn BundleStore,
+    slot: &Slot,
+    account: &str,
+    password: String,
+) -> Result<(), CliError> {
+    let stored = readable(store.load(slot))?;
+    apply(store, slot, account, stored, |b| {
+        b.password = Some(password)
+    })
+}
+
+/// A load for a sign-in, to which a bundle that does not read is none.
+pub fn readable(loaded: Result<Option<Bundle>, CliError>) -> Result<Option<Bundle>, CliError> {
+    match loaded {
+        Err(e) if e.reason() == Some(UNREADABLE) => Ok(None),
+        other => other,
     }
 }
 
-/// The bundle's password as the resolver's keychain source.
+fn apply(
+    store: &dyn BundleStore,
+    slot: &Slot,
+    account: &str,
+    stored: Option<Bundle>,
+    change: impl FnOnce(&mut Bundle),
+) -> Result<(), CliError> {
+    let ours = stored.as_ref().is_some_and(|b| b.belongs_to(slot, account));
+    let mut bundle = stored.filter(|_| ours).unwrap_or_default();
+    change(&mut bundle);
+    if bundle.is_empty() {
+        if ours {
+            store.delete(slot)?;
+        }
+        Ok(())
+    } else {
+        bundle.account = Some(normalize_email(account));
+        store.save(slot, &bundle)
+    }
+}
+
+/// The bundle's password as the resolver's keychain source. The resolver
+/// asks by account (the login email); the profile's slot answers, and only
+/// with a bundle that is that login's.
 pub struct PasswordView<'a> {
-    pub vault: &'a dyn Vault,
+    pub store: &'a dyn BundleStore,
+    pub slot: &'a Slot,
 }
 
 impl KeychainRead for PasswordView<'_> {
     fn service(&self) -> &str {
-        self.vault.service()
+        self.store.service()
     }
     fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
-        Ok(self
-            .vault
-            .load(account)?
+        Ok(load(self.store, self.slot, account)?
             .and_then(|b| b.password)
             .map(Secret::new))
     }
@@ -138,21 +401,23 @@ impl KeychainRead for PasswordView<'_> {
 
 /// The bundle's parked login as the one-time-code flow's parking slot.
 pub struct ParkedView<'a> {
-    pub vault: &'a dyn Vault,
+    pub store: &'a dyn BundleStore,
+    pub slot: &'a Slot,
+    /// The login email the parked login is for.
     pub account: &'a str,
 }
 
 impl ParkingSlot for ParkedView<'_> {
     fn load(&self) -> Result<Option<ParkedLogin>, CliError> {
-        Ok(self.vault.load(self.account)?.and_then(|b| b.parked))
+        Ok(load(self.store, self.slot, self.account)?.and_then(|b| b.parked))
     }
     fn save(&self, parked: &ParkedLogin) -> Result<(), CliError> {
-        update(self.vault, self.account, |b| {
+        update(self.store, self.slot, self.account, |b| {
             b.parked = Some(parked.clone())
         })
     }
     fn clear(&self) -> Result<(), CliError> {
-        update(self.vault, self.account, |b| b.parked = None)
+        update(self.store, self.slot, self.account, |b| b.parked = None)
     }
 }
 
@@ -163,8 +428,10 @@ mod tests {
     #[test]
     fn the_parked_view_meets_the_slot_contract() {
         let vault = MemVault::default();
+        let at = Slot::Vault("work/bundle".into());
         let slot = ParkedView {
-            vault: &vault,
+            store: &vault,
+            slot: &at,
             account: "pat@example.com",
         };
         pk_cli_auth::otp::check_slot_contract(&slot);
@@ -173,21 +440,23 @@ mod tests {
     #[test]
     fn parking_keeps_the_password_and_session() {
         let vault = MemVault::default();
+        let at = &Slot::Keychain("pat@example.com".into());
         let acct = "pat@example.com";
         let mut jar = Jar::new();
         jar.set_cookie("_bright-policy_session=dummy");
-        update(&vault, acct, |b| {
+        update(&vault, at, acct, |b| {
             b.password = Some("dummy-password".into());
             b.jar = Some(jar.clone());
         })
         .unwrap();
         let slot = ParkedView {
-            vault: &vault,
+            store: &vault,
+            slot: at,
             account: acct,
         };
         slot.save(&ParkedLogin::new("in-flight", 100)).unwrap();
         slot.clear().unwrap();
-        let b = vault.load(acct).unwrap().unwrap();
+        let b = vault.load(at).unwrap().unwrap();
         assert_eq!(b.password.as_deref(), Some("dummy-password"));
         assert_eq!(b.jar, Some(jar));
         assert!(b.parked.is_none());
@@ -196,18 +465,306 @@ mod tests {
     #[test]
     fn an_emptied_bundle_removes_the_item() {
         let vault = MemVault::default();
-        update(&vault, "a", |b| b.password = Some("x".into())).unwrap();
-        update(&vault, "a", |b| b.password = None).unwrap();
-        assert!(vault.load("a").unwrap().is_none());
+        let a = Slot::Vault("a/bundle".into());
+        update(&vault, &a, "pat@example.com", |b| {
+            b.password = Some("x".into())
+        })
+        .unwrap();
+        update(&vault, &a, "pat@example.com", |b| b.password = None).unwrap();
+        assert!(vault.load(&a).unwrap().is_none());
     }
 
     #[test]
     fn the_password_view_reads_only_the_password() {
         let vault = MemVault::default();
-        update(&vault, "a", |b| b.password = Some("dummy-password".into())).unwrap();
-        let view = PasswordView { vault: &vault };
-        assert_eq!(view.get("a").unwrap().unwrap().expose(), "dummy-password");
-        assert!(view.get("missing").unwrap().is_none());
+        let a = Slot::Vault("a/bundle".into());
+        let b = Slot::Vault("b/bundle".into());
+        update(&vault, &a, "pat@example.com", |b| {
+            b.password = Some("dummy-password".into())
+        })
+        .unwrap();
+        let view = PasswordView {
+            store: &vault,
+            slot: &a,
+        };
+        assert_eq!(
+            view.get("pat@example.com").unwrap().unwrap().expose(),
+            "dummy-password"
+        );
+        // Another login's password is never handed out.
+        assert!(view.get("other@example.com").unwrap().is_none());
+        let other = PasswordView {
+            store: &vault,
+            slot: &b,
+        };
+        assert!(other.get("pat@example.com").unwrap().is_none());
+    }
+
+    /// A profile whose username changed: the old login's bundle is neither read
+    /// for the new one nor removed by its sign-out, and its first write replaces it.
+    #[test]
+    fn a_bundle_serves_only_the_login_it_belongs_to() {
+        let vault = MemVault::default();
+        let at = Slot::Vault("work/bundle".into());
+        let mut jar = Jar::new();
+        jar.set_cookie("_bright-policy_session=dummy");
+        update(&vault, &at, "old@example.com", |b| {
+            b.password = Some("old-password".into());
+            b.jar = Some(jar.clone());
+        })
+        .unwrap();
+        assert!(load(&vault, &at, "new@example.com").unwrap().is_none());
+        update(&vault, &at, "new@example.com", |b| b.jar = None).unwrap();
+        assert!(load(&vault, &at, "old@example.com").unwrap().is_some());
+        update(&vault, &at, "new@example.com", |b| {
+            b.password = Some("new-password".into())
+        })
+        .unwrap();
+        let b = load(&vault, &at, "new@example.com").unwrap().unwrap();
+        assert_eq!(b.password.as_deref(), Some("new-password"));
+        assert!(
+            b.jar.is_none(),
+            "the old login's session is not carried over"
+        );
+        assert!(load(&vault, &at, "old@example.com").unwrap().is_none());
+    }
+
+    /// A bundle from before profiles names no login: it is the login its keychain
+    /// item is named after, and no other.
+    #[test]
+    fn a_pre_profiles_bundle_belongs_to_its_items_email() {
+        let b = Bundle {
+            password: Some("x".into()),
+            ..Bundle::default()
+        };
+        let item = Slot::Keychain("old@example.com".into());
+        assert!(b.belongs_to(&item, "old@example.com"));
+        assert!(!b.belongs_to(&item, "new@example.com"));
+        assert!(!b.belongs_to(&Slot::Vault("work/bundle".into()), "old@example.com"));
+    }
+
+    /// A username that differs only in case is the same login: its password and
+    /// session are kept, and a write stores the email normalized.
+    #[test]
+    fn a_case_only_change_keeps_the_bundle() {
+        let vault = MemVault::default();
+        let at = Slot::Vault("work/bundle".into());
+        update(&vault, &at, "pat@example.com", |b| {
+            b.password = Some("dummy-password".into())
+        })
+        .unwrap();
+        let b = load(&vault, &at, " PAT@example.com").unwrap().unwrap();
+        assert_eq!(b.password.as_deref(), Some("dummy-password"));
+        update(&vault, &at, "PAT@example.com", |b| b.jar = None).unwrap();
+        assert_eq!(
+            vault.load(&at).unwrap().unwrap().account.as_deref(),
+            Some("pat@example.com")
+        );
+    }
+
+    /// A bundle stored before emails were normalized, in mixed case, still
+    /// matches; so does a pre-profiles item named in mixed case.
+    #[test]
+    fn a_mixed_case_bundle_from_before_still_matches() {
+        let vault = MemVault::default();
+        let at = Slot::Vault("work/bundle".into());
+        vault
+            .save(
+                &at,
+                &Bundle {
+                    account: Some("Pat@example.com".into()),
+                    password: Some("dummy-password".into()),
+                    ..Bundle::default()
+                },
+            )
+            .unwrap();
+        assert!(load(&vault, &at, "pat@example.com").unwrap().is_some());
+        let old = Bundle {
+            password: Some("x".into()),
+            ..Bundle::default()
+        };
+        assert!(old.belongs_to(&Slot::Keychain("Pat@example.com".into()), "pat@example.com"));
+    }
+
+    /// The vault's key outlives a forgotten profile while any entry is left, one
+    /// no profile names included, and goes with the last.
+    #[test]
+    fn forgetting_the_last_entry_removes_the_vaults_key() {
+        use pk_cli_auth::vault::{KeyStore, MemoryKeys, KEY_ACCOUNT};
+        let dir = std::env::temp_dir().join(format!("kin-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = std::sync::Arc::new(MemoryKeys::new());
+        let store = Store::new(
+            // Never reached: both slots are the vault's.
+            CredentialStore::new("piekstra.kin.forget-test"),
+            Vault::new(keys.clone(), &dir),
+        );
+        let work = Slot::Vault("work/bundle".into());
+        let stray = Slot::Vault("half-renamed/bundle".into());
+        for slot in [&work, &stray] {
+            update(&store, slot, "pat@example.com", |b| {
+                b.password = Some("dummy-password".into())
+            })
+            .unwrap();
+        }
+        store.forget(&work).unwrap();
+        assert!(store.load(&work).unwrap().is_none());
+        assert!(store.load(&stray).unwrap().is_some());
+        assert!(keys.get(KEY_ACCOUNT).unwrap().is_some());
+
+        store.forget(&stray).unwrap();
+        assert!(keys.get(KEY_ACCOUNT).unwrap().is_none());
+        // Run again after a failure, it has nothing left to do.
+        store.forget(&stray).unwrap();
+    }
+
+    /// A vault entry that does not decrypt, and one that holds no bundle: every
+    /// read says so without quoting it, a sign-in replaces it, a forget removes it.
+    #[test]
+    fn a_damaged_entry_is_replaced_by_a_sign_in_and_removed_by_a_forget() {
+        use pk_cli_auth::vault::MemoryKeys;
+        let dir = std::env::temp_dir().join(format!("kin-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(
+            CredentialStore::new("piekstra.kin.damaged-test"),
+            Vault::new(MemoryKeys::new(), &dir),
+        );
+        let at = Slot::Vault("work/bundle".into());
+        let email = "pat@example.com";
+        let spoil: [&dyn Fn(); 2] = [
+            &|| {
+                // Only the entry: the vault's own files start with a dot.
+                for file in std::fs::read_dir(&dir).unwrap().flatten() {
+                    if !file.file_name().to_string_lossy().starts_with('.') {
+                        std::fs::write(file.path(), b"PKV1 damaged").unwrap();
+                    }
+                }
+            },
+            &|| {
+                store
+                    .vault
+                    .put("work/bundle", &Secret::new("\"dummy-fragment\""))
+                    .unwrap()
+            },
+        ];
+        for spoil in spoil {
+            let sign_in = || {
+                store_password(&store, &at, email, "dummy-password".into()).unwrap();
+                update(&store, &at, email, |b| b.parked = None).unwrap();
+                let b = load(&store, &at, email).unwrap().unwrap();
+                assert_eq!(b.password.as_deref(), Some("dummy-password"));
+            };
+            sign_in();
+            spoil();
+            let e = load(&store, &at, email).unwrap_err();
+            assert!(is_lost(&e), "{e:?}");
+            assert!(!format!("{e:?}").contains("dummy-fragment"), "{e:?}");
+            let shown = with_commands(e, "kin --profile work").to_string();
+            assert!(shown.contains("`kin --profile work auth login`"), "{shown}");
+            // Nothing but a sign-in writes over it.
+            assert!(update(&store, &at, email, |b| b.jar = None).is_err());
+            sign_in();
+
+            spoil();
+            store.forget(&at).unwrap();
+            assert!(store.load(&at).unwrap().is_none());
+        }
+    }
+
+    /// A keychain item whose first read waits on a dialog; later ones do not.
+    #[derive(Clone)]
+    struct Dialog {
+        item: Arc<Mutex<Option<&'static str>>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        allow: Arc<Mutex<Receiver<()>>>,
+        answered: mpsc::Sender<()>,
+    }
+
+    impl KeyStore for Dialog {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            use std::sync::atomic::Ordering;
+            let first = self.reads.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
+                self.allow.lock().unwrap().recv().unwrap();
+            }
+            let read = self.item.lock().unwrap().map(Secret::new);
+            if first {
+                self.answered.send(()).unwrap();
+            }
+            Ok(read)
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            unreachable!()
+        }
+    }
+
+    const EMAIL: &str = "pat@example.com";
+
+    /// A bounded read of `Dialog` that gave up, and the answer given since.
+    fn answered_late(wait: Duration) -> (BoundedItem, Dialog) {
+        let (press, allow) = mpsc::channel();
+        let (answered, landed) = mpsc::channel();
+        let keychain = Dialog {
+            item: Arc::new(Mutex::new(Some("old session"))),
+            reads: Arc::default(),
+            allow: Arc::new(Mutex::new(allow)),
+            answered,
+        };
+        let item = BoundedItem::new(keychain.clone(), wait);
+        for _ in 0..3 {
+            let e = item.get(EMAIL).unwrap_err();
+            assert_eq!(e.reason(), Some(Reason::CredentialUnreadable));
+        }
+        assert_eq!(keychain.reads(), 1, "one dialog, however many calls");
+        press.send(()).unwrap();
+        landed.recv().unwrap();
+        (item, keychain)
+    }
+
+    impl Dialog {
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The next read that answers.
+    fn next(item: &BoundedItem) -> Option<String> {
+        (0..500)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                item.get(EMAIL).ok()
+            })
+            .expect("the keychain answers")
+            .map(|read| read.expose().to_string())
+    }
+
+    /// A keychain that does not answer: the read gives up, no second one is made
+    /// while it waits, and its answer serves a call made soon after.
+    #[test]
+    fn a_bounded_read_gives_up_and_asks_once() {
+        let (item, keychain) = answered_late(Duration::from_secs(1));
+        assert_eq!(next(&item).as_deref(), Some("old session"));
+        assert_eq!(keychain.reads(), 1);
+        // It serves one call; the next reads the item.
+        assert_eq!(next(&item).as_deref(), Some("old session"));
+        assert_eq!(keychain.reads(), 2);
+    }
+
+    /// An answer nobody called for in time is dropped: the item is read again, so
+    /// a sign-in or a logout made meanwhile holds.
+    #[test]
+    fn a_late_answer_does_not_outlive_a_sign_in_or_a_logout() {
+        for now in [Some("new session"), None] {
+            let wait = Duration::from_millis(50);
+            let (item, keychain) = answered_late(wait);
+            *keychain.item.lock().unwrap() = now;
+            std::thread::sleep(wait * 4);
+            assert_eq!(next(&item).as_deref(), now);
+            assert!(keychain.reads() > 1);
+        }
     }
 
     #[test]

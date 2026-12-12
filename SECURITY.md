@@ -2,13 +2,31 @@
 
 ## Secrets and personal data
 
-- **Credentials live only in the OS keychain** (service `piekstra.kin`, one
-  JSON item per login email holding the password, the session cookie jar and
-  any login parked for its code), or in 1Password, read through `op` at the
-  moment of use. Secrets enter via prompt, `--stdin`, `--from-env`, `--op`,
+- **Credentials live only in the OS keychain or under its key**, one JSON
+  bundle per profile holding the password, the session cookie jar and any
+  login parked for its code: the vault entry `<profile>/bundle` in
+  `~/.config/kin/vault/` (owner-only files, XChaCha20-Poly1305, the key in
+  the keychain item `vault-key` of service `piekstra.kin`), or, for the
+  profile that adopted the sign-in from before profiles, the keychain item
+  `piekstra.kin` / the login email it always used. Or in 1Password, read
+  through `op` at the moment of use. Secrets enter via prompt, `--stdin`, `--from-env`, `--op`,
   or `KIN_PASSWORD` — never a command-line argument, file, or log line.
   A one-time code may be passed as `--code` (it is spent on first use and
   useless without the parked session); `--code -` reads it from stdin.
+- **The config holds no secret, but it names accounts**:
+  `~/.config/kin/config.json` keeps each profile's login email, and its policy
+  number, gro profile and 1Password reference when set. On the first
+  `profiles adopt` or `profiles add`, `kin` keeps one copy of the file as 0.2
+  left it, `config.json.pre-profiles`, for going back to 0.2; upgrading again
+  after that replaces it. It names the adopted login in the same way. Both are
+  readable by you alone. `auth logout --forget` and `profiles remove` of the
+  adopted profile remove that login's email from the config and delete the copy.
+  Every place that can hold a login's email: `config.json` and
+  `config.json.pre-profiles`; `config.json.profiles`, if you made it by the
+  CHANGELOG's "Rolling back" steps (no `kin` command removes that one); each
+  profile's entry in `~/.config/kin/vault/`, encrypted; and the adopted
+  profile's keychain item, which is named after the email it was made for.
+  `config.json.lock` and the vault's file names hold none.
 - **Logs and errors carry URL paths only.** Document downloads redirect to
   pre-signed S3 URLs whose query string is a working credential; `kin`
   never prints it and never sends the Kin session cookie to S3.
@@ -40,22 +58,27 @@ reads someone else's records: a policy reaches a path only after the signed-in l
 own list named it, and a `policy` argument is matched against that list, so a policy
 number you did not get from Kin goes nowhere.
 
-It reads the login from `${XDG_CONFIG_HOME:-~/.config}/kin/config.json` and the session
-from the one keychain item on each call. That item also holds your password, so the
+It acts for one profile, named when it starts (`kin mcp --profile <NAME>`); a call on a
+server started without one is refused before anything is read. It reads that profile's
+login from `${XDG_CONFIG_HOME:-~/.config}/kin/config.json` and its session from its bundle
+on each call. The bundle also holds your password, so the
 password is in memory while the item is read; it is dropped unused. A tool never signs
 in, prompts, sends your password, reads your mailbox, asks for a one-time code, or creates
 or changes a keychain item, so a background server cannot spend your codes or lock your
 account, however often it restarts. Kin rotates the session cookie on each response; the
 server keeps the new copy in memory until the stored session changes, and never writes it
-to the keychain, since a write from a background server could block on a dialog. Only `kin`
+to the vault or the keychain, since a write from a background server could block on a dialog. Only `kin`
 commands advance the stored session, and every new server starts from it, which on stdio
-means each launch or session of the client. So if it has gone stale, `kin auth login` is
-needed even though the session was in use. A missing or lapsed session is an error asking
-the user to run `kin auth login` in a terminal. A keychain error reaches the model only as
-"could not be read": its detail can name the login email and quote the item, so `kin auth
-status` shows that in the terminal. The Claude Desktop extension (`.mcpb`)
-takes no settings and so holds no credential of its own; on macOS its bundled binary needs
-the user's approval, once, to read the `piekstra.kin` keychain item.
+means each launch or session of the client. So if it has gone stale, `kin --profile <NAME>
+auth login` is needed even though the session was in use. A missing or lapsed session is
+an error asking the user to run `kin --profile <NAME> auth login` in a terminal. A keychain
+or vault error reaches the model only as a fixed message saying what to do: answer the
+keychain's dialog, restart a server that cannot reach the keychain, sign in again to replace
+a damaged session, or check `kin --profile <NAME> auth status`. Its detail can name the login
+email and quote the item, so only the terminal shows that. The server waits at most 20
+seconds for a keychain dialog, and raises no second one while one is open. The Claude Desktop extension (`.mcpb`) takes one setting, the profile's name, and so holds no
+credential of its own; on macOS its bundled binary needs the user's approval, once, to
+read the `piekstra.kin` keychain item it reads.
 
 The session goes to one host, `app.kin.com`, which is compiled in: no setting, variable or
 file can redirect it.
@@ -81,7 +104,8 @@ their way to Claude. A tool result gives a property address, coverage and amount
 detailed one gives names and a loan number, so treat the connector as you would anything
 that reads those. Cloudflare is your own account's, and we run no shared service.
 
-`kin auth logout --forget` removes the password, session, settings and `mcp --http` token.
+`kin --profile <NAME> auth logout --forget` removes that profile's password, session and
+settings, and the `mcp --http` token (one for every profile).
 It cannot reach a running `kin mcp --http`, which read its token at the start and keeps
 accepting it until it stops, or a token in `$KIN_MCP_TOKEN`: stop the server (`launchctl
 bootout` for its launchd agent), and unset the variable if it is set.

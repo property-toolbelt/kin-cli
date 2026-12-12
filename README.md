@@ -8,13 +8,13 @@ also serve them to Claude, read-only, over MCP.
 Unofficial; not affiliated with Kin Insurance. Conforms to piekstra-cli spec v1.
 
 ```console
-$ kin policies list
+$ kin --profile home policies list
 NUMBER | STATUS | KIND | ADDRESS | FLOOD_ENDORSEMENT
 KIN-DP-FL-000000001 | Active | Homeowner | 100 Example St, Exampleton, FL 00000-0000 | true
 
-$ kin policies get --term previous
-$ kin documents download declaration_page -o declarations.pdf
-$ kin payments list --all
+$ kin --profile home policies get --term previous
+$ kin --profile home documents download declaration_page -o declarations.pdf
+$ kin --profile home payments list --all
 ```
 
 ## Install
@@ -25,51 +25,84 @@ cargo install --git https://github.com/property-toolbelt/kin-cli --locked
 make install
 ```
 
+## Profiles
+
+Each Kin login is a named profile, and every command that touches a login
+takes `--profile <NAME>`. It is required: there is no default profile, and a
+command run without it exits 2 listing the profiles there are.
+
+```sh
+kin profiles add home                               # one per Kin login
+kin profiles list
+kin profiles rename home house
+kin profiles remove house                           # with its password and session; asks first
+```
+
+Upgrading from 0.2: the sign-in you already have becomes a profile with one
+command, and its keychain item stays where it is, so nothing asks for keychain
+access again:
+
+```sh
+kin profiles adopt home                             # the pre-profiles sign-in is now profile `home`
+kin --profile home config set mailbox gro:home      # if `mailbox` was plain `gro` (no longer accepted)
+```
+
 ## Sign in
 
 Kin signs in with your password and a one-time code sent by email or text.
 
 ```sh
-kin auth login --username you@example.com          # prompts for the password, then the code
+kin profiles add home
+kin --profile home auth login --username you@example.com   # prompts for the password, then the code
 ```
 
 To make later sign-ins unattended:
 
 ```sh
-kin config set op_ref op://Private/Kin/password     # password from 1Password
-kin config set mailbox gro:work                     # read the emailed code with gro
+kin --profile home config set op_ref op://Private/Kin/password   # password from 1Password
+kin --profile home config set mailbox gro:home                   # read the emailed code with gro's profile `home`
 ```
 
-`auth login` stores the password it used and the session in the OS keychain
-(service `piekstra.kin`, one item). When Kin lets the session lapse, the next
-command signs in again by itself if it can read the code from the mailbox;
-otherwise it asks for the code on a terminal, or exits 3 with the login
-parked:
+`mailbox` is `gro:<gro profile>` (`gro profiles list` names them) or `none`.
+Plain `gro` is refused: gro has no default profile, so it names no mailbox.
+
+`auth login` stores the password it used and the session for the profile:
+in kin's vault (`~/.config/kin/vault/`, its key in the OS keychain, service
+`piekstra.kin`), or, for an adopted profile, in the keychain item it always
+used. When Kin lets the session lapse, the next command signs in again by
+itself if it can read the code from the mailbox; otherwise it asks for the
+code on a terminal, or exits 3 with the login parked:
 
 ```sh
-kin auth login --code 123456                        # finish a parked login
+kin --profile home auth login --code 123456                # finish a parked login
 ```
 
 ## Commands
 
 | Command | Output |
 |---|---|
+| `profiles list\|add\|rename\|remove\|adopt` | `profile-list/v1` / `profile-change/v1`; needs no `--profile` |
 | `auth login` / `status [--verify]` / `logout [--forget]` / `set-credential` | `auth-status/v1` |
 | `policies list` | `policy-list/v1` |
 | `policies get [POLICY] [--term current\|previous\|YYYY-MM-DD]` | `policy/v1`: coverage limits, deductibles, flood endorsement and its premium, other features, discounts, lender |
 | `documents list [--policy P] [--term T]` | `document-list/v1` (documents/v1 profile) |
 | `documents download <ID> [-o PATH\|-]` / `--all -o DIR` | `document-download/v1` / `document-download-batch/v1` |
 | `payments list [--past\|--all] [--policy P]` | `payment-list/v1` |
-| `config path\|show\|set\|unset` | settings: `username`, `policy`, `otp_channel`, `mailbox`, `op_ref`, `secret_sources` |
+| `config path\|show\|set\|unset` | the profile's settings: `username`, `policy`, `otp_channel`, `mailbox`, `op_ref`, `secret_sources`. `show --profile N` is `profile-settings/v1`; `path` and `show` without it (`config-file/v1`, the whole file) need no `--profile` |
 | `mcp [--list-tools] [--new-token \| --http --port N]` | serves the read-only tools to Claude ([below](#use-with-claude)) |
 | `info`, `completions <shell>`, `self-update` | the standard family commands |
 
 Every command takes `--json` (one schema-tagged document on stdout), `-v`,
-`-q`. Exit codes: 0 ok, 2 usage, 3 sign-in needed, 4 not found, 5 Kin
-answered unexpectedly.
+`-q`. Every command in the table but `profiles`, `config path|show`, `mcp`'s
+tool list, `info`, `completions` and `self-update` needs `--profile <NAME>`.
+
+Exit codes: 0 ok, 1 another failure (such as a profile another command changed
+meanwhile), 2 usage, 3 sign-in needed, 4 not found, 5 Kin answered
+unexpectedly, or another `kin` held the config lock for 10 seconds (nothing
+was changed; try again), 6 a confirmation that could not be asked.
 
 `POLICY` is a policy number or a unique part of its address; the
-default is the configured `policy`, else the account's only (or only active)
+default is the profile's `policy`, else the account's only (or only active)
 policy.
 
 ## Use with Claude
@@ -77,34 +110,38 @@ policy.
 `kin mcp` serves four read-only tools to Claude over MCP: `kin_policies`, `kin_policy`,
 `kin_documents` and `kin_payments`. Nothing can pay a bill, change a policy or its
 coverage, file a claim or change anything at Kin. Document results name documents and
-carry no link and no contents; you save one with `kin documents download`.
+carry no link and no contents; you save one with `kin --profile <NAME> documents
+download`. A server acts for one profile, named when it starts; one started without
+`--profile` lists its tools but answers every call by naming the flag.
 
-**Claude Code.** After `kin auth login`:
+**Claude Code.** After `kin --profile home auth login`:
 
 ```sh
-claude mcp add kin -- kin mcp
+claude mcp add kin -- kin mcp --profile home
 ```
 
 Or install the `kin-cli` plugin from
 [claude-plugins](https://github.com/piekstra/claude-plugins), which runs the same
-command.
+command with the profile you give it.
 
 **Claude Desktop.** Download `kin-<version>.mcpb` from the
 [latest release](https://github.com/property-toolbelt/kin-cli/releases/latest) and open it. It
-asks for nothing: the bundled `kin` reads the session your installed `kin` stored. On
+asks for one thing, the profile's name: the bundled `kin` reads the session your installed
+`kin` stored for it. On
 macOS the bundled binary is a different program to the keychain, so its first call
-raises a keychain prompt for the `piekstra.kin` item; choose **Always Allow**, or every
-call will ask again.
+raises a keychain prompt for the `piekstra.kin` item (the vault's key, or an adopted
+profile's sign-in); choose **Always Allow**, or it will ask again. A call waits 20 seconds for
+the answer, then says the prompt is open.
 
-Any other MCP client that launches a local server can run `kin mcp`.
+Any other MCP client that launches a local server can run `kin mcp --profile <NAME>`.
 
 Unlike the commands above, the tools never sign in, never send your password and never
 ask for a one-time code, since each sign-in spends one. When Kin lets the session lapse
-they say so, and you run `kin auth login` again. Plan on that: the server keeps Kin's
+they say so, and you run `kin --profile <NAME> auth login` again. Plan on that: the server keeps Kin's
 rotated session cookie in memory only, Claude starts a new server for each launch or
 session, and each new one starts from the session last stored, which only `kin` commands
-advance. How long Kin lets an idle session live has not been measured. `kin auth status
---verify` advances the stored session without signing in, as long as it still works.
+advance. How long Kin lets an idle session live has not been measured. `kin --profile
+<NAME> auth status --verify` advances the stored session without signing in, as long as it still works.
 
 **Claude on the web and mobile.** claude.ai reaches tools through a remote connector,
 and your Kin session stays on your computer, so `kin` serves the same tools from your
@@ -112,7 +149,7 @@ computer to a connector you deploy into your own Cloudflare account:
 
 ```console
 $ kin mcp --new-token            # once: a bearer token, saved in the keychain and printed for the Worker
-$ kin mcp --http --port 8753     # serve on 127.0.0.1 only
+$ kin mcp --http --port 8753 --profile home   # serve profile `home` on 127.0.0.1 only
 ```
 
 `--http` takes the token from `$KIN_MCP_TOKEN` if it is set, then from the keychain.
@@ -128,6 +165,16 @@ premiums, your lender's name, document names and payments pass through Cloudflar
 reach Claude, and detailed results add applicants' names and the loan number
 ([`SECURITY.md`](SECURITY.md)). While the computer sleeps, the tools answer that it is
 offline.
+
+An agent set up before 0.3.0 starts `kin` without `--profile`, and answers every call with a
+usage error. Add `<string>--profile</string>` and `<string>home</string>` (your profile's name)
+to the end of `ProgramArguments` in its plist, then load the edited file, which
+`launchctl kickstart` does not do:
+
+```console
+$ launchctl bootout gui/$(id -u)/com.piekstra.kin-mcp-http
+$ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.piekstra.kin-mcp-http.plist
+```
 
 After `kin self-update`, restart the server: a running one keeps the old code, and its
 launchd agent restarts it only when it exits. Its start line names the version.

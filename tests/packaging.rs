@@ -47,8 +47,11 @@ fn the_manifest_lists_exactly_the_served_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
+    let home = std::env::temp_dir().join(format!("kin-packaging-test-{}", std::process::id()));
     let out = Command::new(env!("CARGO_BIN_EXE_kin"))
         .args(["mcp", "--list-tools"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -61,20 +64,33 @@ fn the_manifest_lists_exactly_the_served_tools() {
     assert_eq!(listed, served);
 }
 
-/// The extension asks for nothing and passes nothing: a token expires, so it
-/// would not last in a settings form, and the password never reaches a tool. The
-/// binary reads what `kin auth login` stored in the OS keychain.
+/// The extension asks for one setting, the kin profile, and passes it as
+/// `--profile`: every tool call needs one (there is no default), and a profile
+/// name is no credential. Nothing secret goes in: a token expires, so it would not
+/// last in a settings form, and the password never reaches a tool. The binary
+/// reads what `kin --profile <NAME> auth login` stored.
 #[test]
-fn every_platform_runs_mcp_with_no_credential_in_its_config() {
+fn every_platform_runs_mcp_for_the_configured_profile_with_no_credential() {
     let m = manifest();
-    assert!(m.get("user_config").is_none(), "no settings to fill in");
+    let settings = m["user_config"].as_object().expect("user_config");
+    assert_eq!(
+        settings.keys().collect::<Vec<_>>(),
+        ["profile"],
+        "the profile is the only setting"
+    );
+    assert_eq!(settings["profile"]["type"], "string");
+    assert_eq!(settings["profile"]["required"], true);
     let config = &m["server"]["mcp_config"];
     let mut configs = vec![config.clone()];
     for os in ["win32", "linux"] {
         configs.push(config["platform_overrides"][os].clone());
     }
     for c in &configs {
-        assert_eq!(c["args"], json!(["mcp"]), "{c}");
+        assert_eq!(
+            c["args"],
+            json!(["mcp", "--profile", "${user_config.profile}"]),
+            "{c}"
+        );
         assert!(
             c["command"]
                 .as_str()
@@ -85,5 +101,6 @@ fn every_platform_runs_mcp_with_no_credential_in_its_config() {
         assert!(c.get("env").is_none(), "{c}");
     }
     let text = m["long_description"].as_str().unwrap();
-    assert!(text.contains("kin auth login"), "{text}");
+    assert!(text.contains("kin --profile <NAME> auth login"), "{text}");
+    assert!(text.contains("kin profiles add <NAME>"), "{text}");
 }

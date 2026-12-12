@@ -514,7 +514,10 @@ fn an_auth_failure_names_the_sign_in_command() {
     for name in TOOLS {
         let text = err(&tools, name, json!({}));
         assert!(text.starts_with("auth:"), "{name}: {text}");
-        assert!(text.contains("kin auth login"), "{name}: {text}");
+        assert!(
+            text.contains("kin --profile <NAME> auth login"),
+            "{name}: {text}"
+        );
     }
 }
 
@@ -536,25 +539,29 @@ fn session_cookie_name() -> &'static str {
     crate::jar::SESSION_COOKIE
 }
 
+fn slot(profile: &str) -> pk_cli_auth::profile::Slot {
+    pk_cli_auth::profile::Slot::Vault(format!("{profile}/bundle"))
+}
+
 #[test]
 fn a_rotated_jar_is_sent_until_the_stored_one_changes() {
     let mut rotated = Rotated::default();
     let (stored, newer) = (jar("stored"), jar("newer"));
-    assert!(rotated.current("a", &stored) == stored);
-    rotated.record("a", &stored, &stored, newer.clone());
-    assert!(rotated.current("a", &stored) == newer);
+    assert!(rotated.current(&slot("a"), &stored) == stored);
+    rotated.record(&slot("a"), &stored, &stored, newer.clone());
+    assert!(rotated.current(&slot("a"), &stored) == newer);
 
     // A new sign-in, or another account, retires the copy.
-    assert!(rotated.current("a", &jar("signed-in")) == jar("signed-in"));
-    assert!(rotated.current("b", &stored) == stored);
+    assert!(rotated.current(&slot("a"), &jar("signed-in")) == jar("signed-in"));
+    assert!(rotated.current(&slot("b"), &stored) == stored);
 }
 
 #[test]
 fn a_slower_read_does_not_put_an_older_jar_back() {
     let mut rotated = Rotated::default();
     let (stored, newer, slower) = (jar("stored"), jar("newer"), jar("slower"));
-    rotated.record("a", &stored, &stored, newer.clone());
+    rotated.record(&slot("a"), &stored, &stored, newer.clone());
     // This read went out with the stored jar, and finished after `newer` arrived.
-    rotated.record("a", &stored, &stored, slower);
-    assert!(rotated.current("a", &stored) == newer);
+    rotated.record(&slot("a"), &stored, &stored, slower);
+    assert!(rotated.current(&slot("a"), &stored) == newer);
 }
