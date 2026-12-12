@@ -15,6 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 use pk_cli_auth::otp::{ParkedLogin, ParkingSlot};
 use pk_cli_auth::profile::Slot;
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_auth::vault::{Held, KeyState, KeyStore, Vault, KEY_UNUSABLE};
+use pk_cli_auth::vault::{Held, KeyStore, Vault, KEY_UNUSABLE};
 use pk_cli_config::profile::StoredProfile;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, Reason};
@@ -112,17 +113,19 @@ pub fn is_lost(e: &CliError) -> bool {
 }
 
 /// Give an error about a lost sign-in the commands that mend it. `command` is
-/// the profile's `kin --profile <NAME>`.
-pub fn with_commands(e: CliError, command: &str) -> CliError {
+/// the profile's `kin --profile <NAME>`, and `vault` the directory of the vault:
+/// with its key lost no command lists or removes an entry that no profile has.
+pub fn with_commands(e: CliError, command: &str, vault: &Path) -> CliError {
     match e.reason() {
         Some(r) if r == UNREADABLE => e.with_remedy(format!(
             "run `{command} auth login`, which signs in again and replaces it"
         )),
         // No entry is written either until the last one is gone.
         Some(r) if r == KEY_UNUSABLE => e.with_remedy(format!(
-            "run `kin auth reset`, which removes every sign-in kept in the vault, as none can be \
-             read without its key; then sign in to each profile again, this one with `{command} \
-             auth login`"
+            "run `{command} auth logout --forget`, and the same for every other profile but one \
+             made by `kin profiles adopt` (it is not in the vault), then sign in again. If the key \
+             is still lost then, delete the files in {}, which removes every sign-in kept there",
+            vault.display()
         )),
         _ => e,
     }
@@ -384,35 +387,6 @@ pub fn write_back(
         Err(e) if [Some(GONE), Some(ACCOUNT_MISMATCH)].contains(&e.reason()) => Ok(()),
         written => written,
     }
-}
-
-/// `auth reset`: remove every sign-in in the vault, and its key, when the key is
-/// lost and none can be read. `ask` confirms it. With a key that reads, each
-/// profile's `auth logout --forget` signs out of Kin first, so this refuses
-/// (exit 2), and a key the keychain did not give is that error: nothing is lost
-/// then. How many entries went.
-pub fn reset(
-    vault: &Vault,
-    lock: &RefreshLock,
-    ask: impl FnOnce() -> Result<(), CliError>,
-) -> Result<usize, CliError> {
-    match vault.read_key()? {
-        KeyState::Lost(_) => {}
-        KeyState::NoEntries => {
-            return Err(CliError::Usage("no sign-in is kept in the vault".into()))
-        }
-        _ => {
-            return Err(CliError::Usage(
-                "the vault's key reads, so no sign-in is lost; nothing was removed".into(),
-            )
-            .with_remedy(
-                "`kin --profile <NAME> auth logout --forget` signs one profile out of Kin and \
-                 removes what is kept for it",
-            ))
-        }
-    }
-    ask()?;
-    lock.forget(|| vault.clear())
 }
 
 /// Store login `account`'s password, for a sign-in: as [`update`], but a bundle
@@ -768,37 +742,24 @@ mod tests {
         std::fs::remove_dir_all(&w.dir).unwrap();
     }
 
-    /// `auth reset` is for a lost key alone, and takes what no profile has too.
+    /// With the key lost no command removes an entry no profile has, so the
+    /// remedy says where the files are.
     #[test]
-    fn a_reset_is_for_a_lost_key_alone() {
-        use pk_cli_auth::vault::Refusal;
-        let w = World::new("reset");
+    fn a_lost_keys_remedy_names_the_vaults_directory() {
+        let w = World::new("lost-remedy");
         let (store, slot) = w.store(w.keys.clone());
-        let lock = RefreshLock::for_test();
-        let stray = Slot::Vault("gone.0a1b2c3d4e5f6a7b/bundle".into());
-        for slot in [&slot, &stray] {
-            update(&store.store, slot, ME, |b| b.password = Some("x".into())).unwrap();
-        }
-        let vault = || Vault::new(w.keys.clone(), w.dir.join("vault"));
-        let never = || panic!("asked");
-        let e = reset(&vault(), &lock, never).unwrap_err();
-        assert_eq!(e.exit_code(), 2);
-        for how in Refusal::ALL {
-            w.keys.refuse(how);
-            assert!(reset(&vault(), &lock, never).unwrap_err().key_not_given());
-            w.keys.reconnect();
-        }
-        assert_eq!(vault().names().unwrap().len(), 2);
-
+        store_password(&store, &slot, ME, "x".into()).unwrap();
         w.keys.forget();
-        let no = || Err(CliError::ConfirmationRequired("no".into()));
-        assert_eq!(reset(&vault(), &lock, no).unwrap_err().exit_code(), 6);
-        assert!(vault().contains("gone.0a1b2c3d4e5f6a7b/bundle").unwrap());
-        assert_eq!(reset(&vault(), &lock, || Ok(())).unwrap(), 2);
-        assert_eq!(reset(&vault(), &lock, never).unwrap_err().exit_code(), 2);
-        // A new sign-in works again.
-        let (store, slot) = w.store(w.keys.clone());
-        store_password(&store, &slot, ME, "new".into()).unwrap();
+        let (store, _) = w.store(w.keys.clone());
+        let e = with_commands(store.load(&slot).unwrap_err(), "kin --profile work", &w.dir);
+        assert_eq!(e.reason(), Some(KEY_UNUSABLE));
+        let says = e.remedy().unwrap();
+        assert!(
+            says.contains("`kin --profile work auth logout --forget`"),
+            "{says}"
+        );
+        assert!(says.contains(&w.dir.display().to_string()), "{says}");
+        assert!(says.contains("removes every sign-in kept there"), "{says}");
         std::fs::remove_dir_all(&w.dir).unwrap();
     }
 
@@ -1065,7 +1026,7 @@ mod tests {
             let e = load(&store, &at, email).unwrap_err();
             assert!(is_lost(&e), "{e:?}");
             assert!(!format!("{e:?}").contains("dummy-fragment"), "{e:?}");
-            let shown = with_commands(e, "kin --profile work").to_string();
+            let shown = with_commands(e, "kin --profile work", Path::new("/vault")).to_string();
             assert!(shown.contains("`kin --profile work auth login`"), "{shown}");
             // Nothing but a sign-in writes over it.
             assert!(update(&store, &at, email, |b| b.jar = None).is_err());

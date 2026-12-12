@@ -68,17 +68,15 @@ use crate::session::{self, page_for_term, parse_term, signed_in_body, TermSel, B
 const PORTAL: &str = "/kin_portal";
 
 /// The tools `kin mcp` serves, for `profile` (`kin mcp --profile <NAME>`).
-/// Nothing here reads the config or the keychain: a client lists tools before
-/// anyone has signed in, and with no profile named.
+/// Nothing here reads the keychain, and a config that does not read is no error:
+/// a client lists tools before anyone has signed in, and with no profile named.
 pub fn tools(profile: Option<String>) -> Result<KinTools<LivePortal<Store>>, CliError> {
-    let shown = profile.clone();
     Ok(KinTools::new(LivePortal::new(
         BASE,
         Store::for_server(BIN)?,
         ConfigStore::new(BIN),
         profile,
-    ))
-    .signing_in_as(shown.as_deref()))
+    )))
 }
 
 /// The one way a tool reaches Kin: a signed-in page's HTML. It offers no way to send
@@ -87,6 +85,11 @@ pub trait Reads {
     fn page(&self, path: &str) -> Result<String, CliError>;
     /// The configured default policy, read on each call.
     fn default_policy(&self) -> Result<Option<String>, CliError>;
+    /// `kin --profile <NAME>`, the start of every command a message names, with the
+    /// name the profile has now: its old one can be another login's.
+    fn command(&self) -> String {
+        format!("{BIN} --profile <NAME>")
+    }
     /// Whether the server can act for a login at all; checked before every call.
     fn ready(&self) -> Result<(), ToolError> {
         Ok(())
@@ -259,6 +262,22 @@ impl<V: BundleStore> Reads for LivePortal<V> {
 
     fn default_policy(&self) -> Result<Option<String>, CliError> {
         Ok(self.login()?.1.policy)
+    }
+
+    fn command(&self) -> String {
+        let name = match self.pinned.get() {
+            Some(pinned) => {
+                let cfg = self.config.load::<Config>().ok();
+                cfg.and_then(|cfg| cfg.profiles.holder(pinned).ok())
+            }
+            // No such profile yet: the name asked for.
+            None => {
+                let given = self.profile.as_deref();
+                given.and_then(|p| ProfileName::parse(p).ok())
+            }
+        };
+        let shown = name.map_or_else(|| "<NAME>".to_string(), |name| name.to_string());
+        format!("{BIN} --profile {shown}")
     }
 
     fn ready(&self) -> Result<(), ToolError> {
@@ -610,45 +629,12 @@ struct PaymentsOut {
 
 /// The toolset `kin mcp` serves.
 pub struct KinTools<R> {
-    server: Server,
     reads: R,
-    /// `kin --profile <NAME>`, the start of every command a message names.
-    command: String,
 }
 
 impl<R: Reads> KinTools<R> {
     pub fn new(reads: R) -> Self {
-        Self::for_command(reads, format!("{BIN} --profile <NAME>"))
-    }
-
-    /// Name `profile` in every command the instructions and the errors give
-    /// (`kin --profile home auth login`): the server acts for that login.
-    pub fn signing_in_as(self, profile: Option<&str>) -> Self {
-        let shown = profile
-            .and_then(|p| ProfileName::parse(p).ok())
-            .map_or_else(|| "<NAME>".to_string(), |p| p.to_string());
-        Self::for_command(self.reads, format!("{BIN} --profile {shown}"))
-    }
-
-    fn for_command(reads: R, command: String) -> Self {
-        let server = Server::new(BIN, env!("CARGO_PKG_VERSION"), "Kin Insurance", "kin")
-            .instructions(format!(
-                "Access here is read-only: no tool can pay a bill, change a policy or its \
-                 coverage, file a claim or change anything at Kin. Signing in spends a one-time \
-                 code, so ask for it only when a tool says it is needed. Amounts are US dollars, \
-                 as decimal strings. Document results name documents and carry no contents or \
-                 links; the user saves one with `{command} documents download <id> -o <path>`. \
-                 Each new server starts from the session last stored, so a lapsed session can \
-                 show on the first call. kin_payments reports what Kin's payments page lists, \
-                 which has shown no paging so far; if Kin cuts a long history short, nothing \
-                 here would say so.",
-            ))
-            .sign_in_command(format!("{command} auth login"));
-        Self {
-            server,
-            reads,
-            command,
-        }
+        Self { reads }
     }
 
     /// The login's policies. No customer has been seen with none, so an empty list is
@@ -847,8 +833,22 @@ const TOOL_NAMES: [&str; 4] = [
 ];
 
 impl<R: Reads> Toolset for KinTools<R> {
+    /// Made anew for each error, as the profile can have been renamed.
     fn server(&self) -> Server {
-        self.server.clone()
+        let command = self.reads.command();
+        Server::new(BIN, env!("CARGO_PKG_VERSION"), "Kin Insurance", "kin")
+            .instructions(format!(
+                "Access here is read-only: no tool can pay a bill, change a policy or its \
+                 coverage, file a claim or change anything at Kin. Signing in spends a one-time \
+                 code, so ask for it only when a tool says it is needed. Amounts are US dollars, \
+                 as decimal strings. Document results name documents and carry no contents or \
+                 links; the user saves one with `{command} documents download <id> -o <path>`. \
+                 Each new server starts from the session last stored, so a lapsed session can \
+                 show on the first call. kin_payments reports what Kin's payments page lists, \
+                 which has shown no paging so far; if Kin cuts a long history short, nothing \
+                 here would say so.",
+            ))
+            .sign_in_command(format!("{command} auth login"))
     }
 
     fn tools(&self) -> Vec<ToolDef> {
@@ -912,7 +912,7 @@ impl<R: Reads> Toolset for KinTools<R> {
             ErrorKind::Other => e.with_fix(format!(
                 "If it persists, ask the user to check `{} auth status` and `{BIN} --version` in \
                  a terminal",
-                self.command
+                self.reads.command()
             )),
             _ => e,
         })

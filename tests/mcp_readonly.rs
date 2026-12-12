@@ -284,7 +284,6 @@ fn over_as(
         config,
         profile.map(str::to_string),
     ))
-    .signing_in_as(profile)
 }
 
 fn every_tool_call() -> Vec<(&'static str, Value)> {
@@ -722,6 +721,11 @@ fn a_server_follows_its_profile_and_not_the_name() {
         let write = |v: Value| std::fs::write(&path, v.to_string()).unwrap();
         write(json!({"profiles": {"house": ours, "home": other}}));
         assert!(!call().is_error());
+        // `home` is another login now: no command names it.
+        write(json!({"profiles": {"house": {"storage_name": "home"}, "home": other}}));
+        let said = fails_with(&call(), "auth:");
+        assert!(said.contains("`kin --profile house auth login"), "{said}");
+        assert!(!said.contains("--profile home"), "{said}");
         // Removed, or forgotten, which gives it another storage name.
         write(json!({"profiles": {"home": other}}));
         let said = fails_with(&call(), "usage");

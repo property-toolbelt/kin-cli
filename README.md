@@ -93,7 +93,6 @@ kin --profile home auth login --code 123456                # finish a parked log
 | `profiles list\|add\|rename\|remove\|adopt` | `profile-list/v1` / `profile-change/v1`; needs no `--profile` |
 | `profiles leftovers [--remove STORAGE_NAME]` | `profile-leftovers/v1` / `profile-leftover-removed/v1`; needs no `--profile` |
 | `auth login` / `status [--verify]` / `logout [--forget]` / `set-credential` | `auth-status/v1` |
-| `auth reset [--force]` | `auth-reset/v1`: removes every sign-in from the vault when its key is lost and none can be read; asks first, needs no `--profile` |
 | `policies list` | `policy-list/v1` |
 | `policies get [POLICY] [--term current\|previous\|YYYY-MM-DD]` | `policy/v1`: coverage limits, deductibles, flood endorsement and its premium, other features, discounts, lender |
 | `documents list [--policy P] [--term T]` | `document-list/v1` (documents/v1 profile) |
@@ -105,7 +104,7 @@ kin --profile home auth login --code 123456                # finish a parked log
 
 Every command takes `--json` (one schema-tagged document on stdout), `-v`,
 `-q`. Every command in the table but `profiles`, `config path|show`, `mcp`'s
-tool list, `auth reset`, `info`, `completions` and `self-update` needs
+tool list, `info`, `completions` and `self-update` needs
 `--profile <NAME>`.
 
 Exit codes: 0 ok, 1 another failure (such as a profile another command changed

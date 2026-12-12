@@ -51,8 +51,6 @@ started without one is a usage error naming the flag and the profiles.
   started for (`GONE`, `ACCOUNT_MISMATCH`). `auth logout` ends at Kin every
   session it deletes, through cli-common's `SignOut` (`session::sign_out`),
   with `--forget` another login's too, and says when Kin did not confirm one.
-- `auth reset` (`bundle::reset`) is for a lost vault key alone: nothing can be
-  signed out then. With a key that reads it refuses.
 - `kin mcp` looks its profile up as it starts (`LivePortal::new`) and stays
   with it. `auth logout --forget` gives the profile a new storage name, so a
   server from before it must be started again, and says so.

@@ -15,7 +15,7 @@ use pk_cli_config::profile::command::ProfilesCommand;
 use pk_cli_config::profile::{ProfileArg, ProfileName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
-use pk_cli_core::{confirm, output, resolve, CliError, CommonArgs, Paged, RangeArgs};
+use pk_cli_core::{output, resolve, CliError, CommonArgs, Paged, RangeArgs};
 use pk_cli_documents::{fs_safe, verify_download, Document, DownloadBatch, SavedDocument};
 use pk_cli_secrets::{CredentialStore, OnePassword, OpArgs, Secret, SecretSourceArgs};
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
@@ -85,14 +85,6 @@ enum AuthCmd {
     /// settings, and the `kin mcp --http` bearer token. A running `kin mcp` of
     /// the profile must be started again after it.
     Logout(LogoutArgs),
-    /// Remove every sign-in in kin's vault when the vault's key is lost and none
-    /// can be read (auth-reset/v1). Needs no --profile; asks first. With a key
-    /// that reads it refuses: `auth logout --forget` signs out of Kin too.
-    Reset {
-        /// Remove without asking.
-        #[arg(long)]
-        force: bool,
-    },
     /// Store the password without signing in (rotation / headless setup).
     SetCredential(SetCredentialArgs),
 }
@@ -209,7 +201,8 @@ fn main() {
         Some(profile) => session::command(&ConfigStore::new(BIN), profile),
         None => format!("{BIN} --profile <NAME>"),
     };
-    if let Err(e) = run(&cli).map_err(|e| bundle::with_commands(e, &command())) {
+    let vault = pk_cli_auth::vault::default_dir(BIN).unwrap_or_default();
+    if let Err(e) = run(&cli).map_err(|e| bundle::with_commands(e, &command(), &vault)) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
 }
@@ -535,41 +528,6 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     );
                 }
             }
-            Ok(())
-        }
-        AuthCmd::Reset { force } => {
-            if cli.profile.profile.is_some() {
-                return Err(CliError::Usage(format!(
-                    "`{BIN} auth reset` removes every profile's sign-in from the vault, so it takes \
-                     no --profile; `{BIN} --profile <NAME> auth logout --forget` is one profile's"
-                )));
-            }
-            let interactive = cli.common.interactive();
-            confirm::require_confirmable(*force, interactive, "removing every sign-in")?;
-            let cfg: Config = store.load()?;
-            let mut whose = Vec::new();
-            for name in cfg.profiles.names() {
-                if let Slot::Vault(_) = session::slot(&cfg.profiles, name)? {
-                    whose.push(name.to_string());
-                }
-            }
-            let whose = match whose.is_empty() {
-                true => "no profile of this config".to_string(),
-                false => format!("profiles: {}", whose.join(", ")),
-            };
-            let creds = Store::for_binary(BIN)?;
-            let question = format!(
-                "The vault's key is lost. Remove every sign-in kept in it ({whose})? Each needs a new \
-                 sign-in"
-            );
-            let ask = || confirm::confirm(*force, &question);
-            let removed = bundle::reset(&creds.vault, &RefreshLock::for_binary(BIN)?, ask)?;
-            output::emit(
-                cli.common.json,
-                "auth-reset",
-                serde_json::json!({ "removed": removed }),
-                |_| println!("removed {removed} sign-in(s) and the vault's lost key"),
-            );
             Ok(())
         }
         AuthCmd::SetCredential(args) => {

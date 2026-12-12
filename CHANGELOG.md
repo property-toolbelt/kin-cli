@@ -31,15 +31,17 @@ item is renamed.
   there until it lapses.
 - After `auth logout --forget`, start a running `kin mcp` of the profile again, with or without
   `--http`: it serves the profile no more, and says so. The logout says it too.
-- New: `kin auth reset` removes every sign-in from the vault when the vault's key is lost and none
-  can be read, also those no profile has. It asks first (`--force`), and refuses while the key reads.
 - `auth login` and `auth set-credential` check that the sign-in could be stored before they read a
   password or send a code. A keychain dialog that is denied or not answered stops them there.
 - The reason of a keychain that did not give the key is `key_not_read`, also in `auth login`. It was
   missing for a denied dialog and `credential_unreadable` for one nobody answered.
-- Errors of a lost vault key name `kin auth reset`, also from `kin profiles leftovers`.
+- `kin profiles leftovers` with the vault's key lost names the commands that mend it. That error also
+  says where the vault's files are: entries no profile has can then only be deleted there.
 - `kin mcp` acts for the profile it was started for, also after a rename, and never for another
-  profile that gets its name.
+  profile that gets its name. The commands it gives name the profile as it is called now. After a
+  rename, put the new name where the server is started (the MCP registration, the extension's
+  setting, the launchd plist): its next start fails on the old one, or serves another profile that
+  has it by then.
 - Messages name the profile as it is called when they are printed.
 - `profiles add`, `adopt` and `rename` refuse the name `drive` (exit 2).
 - cli-common v0.56.0, up from v0.51.0.

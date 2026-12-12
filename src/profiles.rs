@@ -100,7 +100,7 @@ impl ProfileHost for Host<'_> {
     }
 
     fn leftovers_failure(&self, e: CliError) -> CliError {
-        crate::bundle::with_commands(e, &format!("{BIN} --profile <NAME>"))
+        crate::bundle::with_commands(e, &format!("{BIN} --profile <NAME>"), self.vault.dir())
     }
 
     fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
