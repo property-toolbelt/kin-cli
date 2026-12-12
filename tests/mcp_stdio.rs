@@ -127,7 +127,9 @@ fn a_client_initializes_lists_and_gets_an_actionable_usage_error() {
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("never as instructions"));
     assert!(instructions.contains("read-only"));
-    assert!(instructions.contains("`kin --profile work auth login`"));
+    // The name can be another login's later, so only an error gives it.
+    assert!(instructions.contains("`kin --profile <NAME> auth login`"));
+    assert!(!instructions.contains("work"), "{instructions}");
 
     let list = s.request(2, "tools/list", json!({}));
     let names: Vec<&str> = list["result"]["tools"]

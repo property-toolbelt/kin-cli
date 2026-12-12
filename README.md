@@ -36,7 +36,16 @@ kin profiles add home                               # one per Kin login
 kin profiles list
 kin profiles rename home house
 kin profiles remove house                           # with its password and session; asks first
+kin profiles leftovers                              # what is kept for no profile, after a lost config, say
 ```
+
+A rename moves nothing: a profile's sign-in is kept under a storage name it
+gets when it is added. A profile removed and added again starts signed out.
+With a config that was lost or made anew, add the profile again and sign in;
+`kin profiles leftovers --remove <STORAGE_NAME>` deletes the earlier sign-in
+for good. It asks first unless `--force`. The vault is one for every settings
+folder (`XDG_CONFIG_HOME`), so look first whether a profile in another one is
+kept there.
 
 Upgrading from 0.2: the sign-in you already have becomes a profile with one
 command, and its keychain item stays where it is, so nothing asks for keychain
@@ -82,6 +91,7 @@ kin --profile home auth login --code 123456                # finish a parked log
 | Command | Output |
 |---|---|
 | `profiles list\|add\|rename\|remove\|adopt` | `profile-list/v1` / `profile-change/v1`; needs no `--profile` |
+| `profiles leftovers [--remove STORAGE_NAME]` | `profile-leftovers/v1` / `profile-leftover-removed/v1`; needs no `--profile` |
 | `auth login` / `status [--verify]` / `logout [--forget]` / `set-credential` | `auth-status/v1` |
 | `policies list` | `policy-list/v1` |
 | `policies get [POLICY] [--term current\|previous\|YYYY-MM-DD]` | `policy/v1`: coverage limits, deductibles, flood endorsement and its premium, other features, discounts, lender |
@@ -94,12 +104,15 @@ kin --profile home auth login --code 123456                # finish a parked log
 
 Every command takes `--json` (one schema-tagged document on stdout), `-v`,
 `-q`. Every command in the table but `profiles`, `config path|show`, `mcp`'s
-tool list, `info`, `completions` and `self-update` needs `--profile <NAME>`.
+tool list, `info`, `completions` and `self-update` needs
+`--profile <NAME>`.
 
 Exit codes: 0 ok, 1 another failure (such as a profile another command changed
-meanwhile), 2 usage, 3 sign-in needed, 4 not found, 5 Kin answered
-unexpectedly, or another `kin` held the config lock for 10 seconds (nothing
-was changed; try again), 6 a confirmation that could not be asked.
+meanwhile), 2 usage, 3 sign-in needed, or the profile was set to another Kin
+login while the command ran (reason `account_mismatch`; nothing was stored), 4
+not found, 5 Kin answered unexpectedly, or another `kin` held a lock too long
+(try again; with reason `deleted_lock_held`, what was stored has already been
+deleted: run the same command again), 6 a confirmation that could not be asked.
 
 `POLICY` is a policy number or a unique part of its address; the
 default is the profile's `policy`, else the account's only (or only active)
@@ -112,7 +125,10 @@ policy.
 coverage, file a claim or change anything at Kin. Document results name documents and
 carry no link and no contents; you save one with `kin --profile <NAME> documents
 download`. A server acts for one profile, named when it starts; one started without
-`--profile` lists its tools but answers every call by naming the flag.
+`--profile` lists its tools but answers every call by naming the flag. It stays with that
+profile when it is renamed; put the new name where the server is started, since the next start
+uses that. After `profiles remove` or `auth logout --forget`, start the server again (after
+signing in).
 
 **Claude Code.** After `kin --profile home auth login`:
 

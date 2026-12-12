@@ -3,6 +3,75 @@
 All notable changes to `kin` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
+## 0.4.0 — unreleased
+
+A renamed profile keeps its sign-in where it is. No new sign-in is needed, and no keychain
+item is renamed.
+
+- `kin profiles rename` moves nothing: a profile's password and session are kept in the vault
+  under a storage name (`<NAME>.<16 hex digits>`) that it gets when it is added or adopted and
+  keeps. Before, a rename that was cut off halfway could leave the sign-in under the other
+  name. A profile made by 0.3.0 stays stored under the name it had.
+- A profile removed and added again starts signed out, and a command that was running for the
+  removed one stores nothing.
+- New: `kin profiles leftovers` (`profile-leftovers/v1`) lists sign-ins kept under a storage name
+  no profile has, as after a lost config. `--remove <STORAGE_NAME>` deletes one for good
+  (`profile-leftover-removed/v1`); it asks first unless `--force`.
+- `kin profiles remove` needs no vault key, so a lost one does not stop it.
+- A command stores a password or session only while its profile is still for the Kin login it
+  started for. With another one set meanwhile, `auth login` and `auth set-credential` exit 3
+  (reason `account_mismatch`) with nothing stored, and a read prints what it read and stores
+  nothing. Before, it replaced the other login's password.
+- Fixed: `auth logout --forget` could delete a session without signing it out at Kin: one that
+  another command stored while the first was being signed out. It was then live at Kin with
+  nothing left here to end it. Every version before this has the fault. `auth logout` now signs out
+  each session it deletes, also when it cannot have the lock in time (exit 5, reason
+  `deleted_lock_held`; run it again), and with `--forget` another login's session that is still
+  stored for the profile. When Kin does not confirm a sign-out, it says so: that session may work
+  there until it lapses.
+- After `auth logout --forget`, start a running `kin mcp` of the profile again, with or without
+  `--http`: it serves the profile no more, and says so. The logout says it too.
+- `auth login` and `auth set-credential` check that the sign-in could be stored before they read a
+  password or send a code. A keychain dialog that is denied or not answered stops them there.
+- The reason of a keychain that did not give the key is `key_not_read`, also in `auth login`. It was
+  missing for a denied dialog and `credential_unreadable` for one nobody answered.
+- `kin profiles leftovers` with the vault's key lost names the commands that mend it. That error also
+  says where the vault's files are: entries no profile has can then only be deleted there.
+- `kin mcp` acts for the profile it was started for, also after a rename, and never for another
+  profile that gets its name. The commands it gives name the profile as it is called now. After a
+  rename, put the new name where the server is started (the MCP registration, the extension's
+  setting, the launchd plist): its next start fails on the old one, or serves another profile that
+  has it by then.
+- Messages name the profile as it is called when they are printed.
+- `profiles add`, `adopt` and `rename` refuse the name `drive` (exit 2).
+- cli-common v0.56.0, up from v0.51.0.
+
+### Going back to 0.3.0
+
+0.3.0 reads a config that 0.4.0 only used. Once 0.4.0 has added, adopted or renamed a profile,
+or run `auth logout --forget`, 0.3.0 refuses the file (exit 1, unchanged), since it would look
+for the sign-ins under other names. So keep a copy before the first of those:
+
+```sh
+cp -n ~/.config/kin/config.json ~/.config/kin/config.json.0.3
+```
+
+To go back, install 0.3.0 and put the copy back over `config.json`. A profile added since is
+not in it and needs a new sign-in, and one removed since is listed with no sign-in. Without a
+copy, use 0.4.0 to remove each profile added since, and each one `auth logout --forget` was run on
+(add that one again in 0.3.0), and rename the others to the names they had. Do not remove the
+adopted profile: that deletes the sign-in from before profiles. If it was adopted with 0.4.0,
+renaming does not help either, so edit `~/.config/kin/config.json` by hand, last and with no `kin`
+running. In `profiles`:
+
+1. Delete the `storage_name` line of the adopted profile, and keep its `legacy_credential`. When
+   `storage_name` was the last line of its entry, also delete the comma that then ends the line
+   before it: JSON allows none before a `}`.
+2. When no entry has a `storage_name` any more, delete the first entry, whose key is `this file was
+   written by a newer version of this program; …`. 0.3.0 refuses the file until then.
+
+To go back to 0.2.x, follow "Rolling back" under 0.3.0, which holds for 0.4.0 too.
+
 ## 0.3.0 — 2026-12-12
 
 Breaking: every command that touches a Kin login now needs `--profile <NAME>`.

@@ -4,7 +4,7 @@
 
 - **Credentials live only in the OS keychain or under its key**, one JSON
   bundle per profile holding the password, the session cookie jar and any
-  login parked for its code: the vault entry `<profile>/bundle` in
+  login parked for its code: the vault entry `<storage name>/bundle` in
   `~/.config/kin/vault/` (owner-only files, XChaCha20-Poly1305, the key in
   the keychain item `vault-key` of service `piekstra.kin`), or, for the
   profile that adopted the sign-in from before profiles, the keychain item
@@ -59,7 +59,9 @@ own list named it, and a `policy` argument is matched against that list, so a po
 number you did not get from Kin goes nowhere.
 
 It acts for one profile, named when it starts (`kin mcp --profile <NAME>`); a call on a
-server started without one is refused before anything is read. It reads that profile's
+server started without one is refused before anything is read. It stays with that profile
+when it is renamed, and after `profiles remove` or `auth logout --forget` it serves no login,
+also if a profile of the same name is added again, until it is started again. It reads that profile's
 login from `${XDG_CONFIG_HOME:-~/.config}/kin/config.json` and its session from its bundle
 on each call. The bundle also holds your password, so the
 password is in memory while the item is read; it is dropped unused. A tool never signs

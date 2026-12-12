@@ -8,13 +8,16 @@
 
 use pk_cli_auth::otp::{CodeShape, GroMailbox, MailQuery, OtpCode, OtpLogin};
 use pk_cli_auth::profile::Slot;
-use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_auth::sign_out::{SignOut, SignedOut};
+use pk_cli_auth::vault::Held;
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
+use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_cli_secrets::{Secret, SecretResolver, SecretSpec, SourceKind};
 
-use crate::bundle::{self, BundleStore, ParkedView, PasswordView};
+use crate::bundle::{self, BundleStore, Guarded, ParkedView, PasswordView};
 use crate::client::{path_of, Http, KinLogin, Page};
-use crate::config::{parse_mailbox, MailboxSetting, Settings};
+use crate::config::{parse_mailbox, Config, MailboxSetting, Settings};
 use crate::jar::Jar;
 use crate::parse::{self, Term};
 
@@ -37,7 +40,9 @@ pub struct Ctx<'a> {
     /// Where the profile's bundle is kept.
     pub slot: Slot,
     /// The profile, for the commands a message names.
-    pub profile: ProfileName,
+    pub profile: StoredProfile,
+    /// Where the profile is looked up, for the name it has now.
+    pub config: &'a ConfigStore,
     pub verbose: bool,
     pub quiet: bool,
     pub interactive: bool,
@@ -46,7 +51,7 @@ pub struct Ctx<'a> {
 impl Ctx<'_> {
     /// `kin --profile <NAME>`, the start of every command a message names.
     pub fn command(&self) -> String {
-        format!("{BIN} --profile {}", self.profile)
+        command(self.config, &self.profile)
     }
 
     fn note(&self, msg: &str) {
@@ -56,8 +61,20 @@ impl Ctx<'_> {
     }
 }
 
+/// `kin --profile <NAME>` for `profile` as it is called now, for a message: it
+/// can be renamed while a command waits for a code, and another profile can
+/// get its name. `<NAME>` once it was removed.
+pub fn command(config: &ConfigStore, profile: &StoredProfile) -> String {
+    let name = match config.load::<Config>() {
+        Ok(cfg) => cfg.profiles.holder(profile).ok(),
+        Err(_) => Some(profile.name().clone()),
+    };
+    let name = name.map_or("<NAME>".to_string(), |n| n.to_string());
+    format!("{BIN} --profile {name}")
+}
+
 /// Where profile `name`'s bundle is kept.
-pub fn slot(profiles: &Profiles, name: &ProfileName) -> Slot {
+pub fn slot(profiles: &Profiles, name: &ProfileName) -> Result<Slot, CliError> {
     Slot::of(profiles, name, bundle::ENTRY)
 }
 
@@ -306,10 +323,12 @@ impl<'a> Portal<'a> {
 
     /// Write the (rotated) session back to the profile's bundle. A session
     /// this command only replayed is not written once the bundle no longer
-    /// holds one: an `auth logout` ran meanwhile, and stays done.
+    /// holds one: an `auth logout` ran meanwhile, and stays done. Nor is any
+    /// once the profile was removed or is another login's: what was read was
+    /// this login's, so that is no failure of the read.
     pub fn save(&self) -> Result<(), CliError> {
         let jar = self.http.jar.clone();
-        bundle::update(self.ctx.store, &self.ctx.slot, &self.ctx.account, |b| {
+        bundle::write_back(self.ctx.store, &self.ctx.slot, &self.ctx.account, |b| {
             if self.relogged || b.jar.is_some() {
                 b.jar = Some(jar);
             }
@@ -319,33 +338,163 @@ impl<'a> Portal<'a> {
     pub fn jar(&self) -> &Jar {
         &self.http.jar
     }
+}
 
-    /// Sign out at Kin (best effort) and forget the session locally.
-    pub fn sign_out(&mut self) -> Result<bool, CliError> {
-        let mut remote = false;
-        if self.http.jar.has_session() {
-            if let Ok(home) = self.http.get_following("/kin_portal") {
-                if let Some(token) = parse::form_token(&home.body, "/users/sign_out") {
-                    remote = self
-                        .http
-                        .post_form(
-                            "/users/sign_out",
-                            &[("_method", "delete"), ("authenticity_token", &token)],
-                        )
-                        .is_ok_and(|p| p.is_redirect());
+/// `auth logout`: end at Kin, with `end`, every session this deletes, and delete
+/// it. Another login's bundle (the profile's username changed) stays, but with
+/// `forget` the whole bundle goes, whoever's it is, password and all, also one
+/// that does not read. `SignedOut::ended` says whether Kin confirmed each end.
+pub fn sign_out(
+    store: &Guarded,
+    slot: &Slot,
+    account: &str,
+    forget: bool,
+    end: &dyn Fn(&Jar) -> bool,
+) -> Result<SignedOut, CliError> {
+    SignOut {
+        lock: &store.lock,
+        read: &|| {
+            Ok(vec![match store.store.held(slot)? {
+                Held::Is(b) if (forget || b.belongs_to(slot, account)) && b.has_session() => {
+                    Held::Is(b.jar.unwrap_or_default())
                 }
+                Held::Is(_) | Held::Nothing => Held::Nothing,
+                // Only `--forget` removes what does not read.
+                Held::Lost(e) if !forget => return Err(e),
+                Held::Lost(e) => Held::Lost(e),
+            }])
+        },
+        // The lock is held, so this goes past `store`, which would take it again.
+        delete: &|| {
+            store.check()?;
+            if forget {
+                store.store.forget(slot)?;
+                return Ok(true);
             }
-        }
-        bundle::update(self.ctx.store, &self.ctx.slot, &self.ctx.account, |b| {
-            b.jar = None
-        })?;
-        Ok(remote)
+            let stored = store.store.load(slot)?;
+            bundle::apply(&store.store, slot, account, stored, |b| b.jar = None)?;
+            Ok(true)
+        },
+        // Kin gives the session another cookie with each answer, so two are one
+        // sign-in only when they are equal. Ending one twice does no harm.
+        same: &|a, b| a == b,
+        end,
     }
+    .logout(None)
+}
+
+/// What `auth logout` says it did at Kin, and the warning when a session may
+/// still be live there, which no later run can end.
+pub fn sign_out_note(done: &SignedOut) -> (&'static str, Option<&'static str>) {
+    const LIVE: &str = "warning: Kin did not confirm the sign-out, so that session may work there \
+                        until it lapses. It is no longer stored here";
+    const UNREAD: &str = "warning: the stored sign-in did not read, so a session in it was not \
+                          signed out of Kin and may work there until it lapses";
+    match done.ended {
+        Some(true) if done.lost.is_empty() => ("signed out of Kin", None),
+        Some(false) => ("session cleared", Some(LIVE)),
+        _ if !done.lost.is_empty() => ("session cleared", Some(UNREAD)),
+        _ => ("session cleared", None),
+    }
+}
+
+/// End the session of `http`'s jar at Kin. Whether it is over there: Kin took
+/// the sign-out, or no longer knew the session.
+pub fn end(http: &mut Http) -> bool {
+    if !http.jar.has_session() {
+        return false;
+    }
+    let Ok(home) = http.get_following("/kin_portal") else {
+        return false;
+    };
+    if home.needs_login() {
+        return true;
+    }
+    parse::form_token(&home.body, "/users/sign_out").is_some_and(|token| {
+        http.post_form(
+            "/users/sign_out",
+            &[("_method", "delete"), ("authenticity_token", &token)],
+        )
+        .is_ok_and(|p| p.is_redirect())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pk_cli_core::Reason;
+
+    /// Kin on a local port: the portal page it answers, and the sign-out.
+    fn kin(home: String, sign_out: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, mut buf) = (stream.unwrap(), [0; 8192]);
+                let n = stream.read(&mut buf).unwrap();
+                let answer = match buf[..n].starts_with(b"POST /users/sign_out ") {
+                    true => &sign_out,
+                    false => &home,
+                };
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        base
+    }
+
+    fn answer(status: &str, location: Option<&str>, body: &str) -> String {
+        let location = location.map_or(String::new(), |l| format!("location: {l}\r\n"));
+        format!(
+            "HTTP/1.1 {status}\r\n{location}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// `auth logout` warns unless this says the session is over at Kin.
+    #[test]
+    fn an_end_is_confirmed_by_kin_alone() {
+        let form = r#"<form action="/users/sign_out" method="post"><input type="hidden" name="authenticity_token" value="dummy"></form>"#;
+        let signed_in = answer("200 OK", None, form);
+        let gone = answer("302 Found", Some("/"), "");
+        let refused = answer("422 Unprocessable Entity", None, "");
+        for (what, home, sign_out, over) in [
+            (
+                "no session there",
+                answer("302 Found", Some("/users/sign_in"), ""),
+                &refused,
+                true,
+            ),
+            ("signed out", signed_in.clone(), &gone, true),
+            ("sign-out refused", signed_in.clone(), &refused, false),
+            (
+                "sign-out not redirected",
+                signed_in,
+                &answer("200 OK", None, ""),
+                false,
+            ),
+            (
+                "no form",
+                answer("200 OK", None, "<p>home</p>"),
+                &gone,
+                false,
+            ),
+            (
+                "page failed",
+                answer("500 Internal Server Error", None, ""),
+                &gone,
+                false,
+            ),
+        ] {
+            let mut jar = Jar::default();
+            jar.set_cookie(&format!("{}=dummy; path=/", crate::jar::SESSION_COOKIE));
+            let mut http = Http::at(&kin(home, sign_out.clone()), jar, false).unwrap();
+            assert_eq!(end(&mut http), over, "{what}");
+        }
+        // Nothing to end, and nobody asked.
+        let mut http = Http::at("http://127.0.0.1:9", Jar::default(), false).unwrap();
+        assert!(!end(&mut http));
+    }
 
     #[test]
     fn every_profile_the_config_accepts_is_one_gro_accepts() {
@@ -397,12 +546,17 @@ mod tests {
         let store = bundle::MemVault::default();
         let cfg = Settings::default();
         let slot = Slot::Vault("work/bundle".into());
+        let mut profiles = Profiles::default();
+        let work = ProfileName::parse("work").unwrap();
+        profiles.add(work.clone());
+        let config = ConfigStore::new("kin-none").with_override(Some("/nonexistent/kin"));
         let ctx = Ctx {
+            config: &config,
             store: &store,
             cfg: &cfg,
             account: "pat@example.com".into(),
             slot: slot.clone(),
-            profile: ProfileName::parse("work").unwrap(),
+            profile: profiles.stored(&work).unwrap(),
             verbose: false,
             quiet: true,
             interactive: false,
@@ -426,6 +580,105 @@ mod tests {
         portal.relogged = true;
         portal.save().unwrap();
         assert!(store.load(&slot).unwrap().is_some());
+    }
+
+    /// What was read was this login's, so a write that is refused because the
+    /// profile was removed or is another login's is no failure of the read. Any
+    /// other failure is.
+    #[test]
+    fn a_read_is_no_failure_when_its_session_is_not_kept() {
+        struct Refusing(bundle::MemVault, std::cell::Cell<Option<Reason>>);
+        impl BundleStore for Refusing {
+            fn service(&self) -> &str {
+                self.0.service()
+            }
+            fn load(&self, slot: &Slot) -> Result<Option<bundle::Bundle>, CliError> {
+                self.0.load(slot)
+            }
+            fn save(&self, slot: &Slot, bundle: &bundle::Bundle) -> Result<(), CliError> {
+                self.0.save(slot, bundle)
+            }
+            fn delete(&self, slot: &Slot) -> Result<bool, CliError> {
+                self.0.delete(slot)
+            }
+            fn locked(
+                &self,
+                run: &mut dyn FnMut() -> Result<(), CliError>,
+            ) -> Result<(), CliError> {
+                match self.1.get() {
+                    Some(reason) => Err(CliError::Other("refused".into()).because(reason)),
+                    None => run(),
+                }
+            }
+        }
+        let store = Refusing(bundle::MemVault::default(), std::cell::Cell::new(None));
+        let (cfg, slot) = (Settings::default(), Slot::Vault("work/bundle".into()));
+        let mut profiles = Profiles::default();
+        let work = ProfileName::parse("work").unwrap();
+        profiles.add(work.clone());
+        let config = ConfigStore::new("kin-none").with_override(Some("/nonexistent/kin"));
+        let ctx = Ctx {
+            config: &config,
+            store: &store,
+            cfg: &cfg,
+            account: "pat@example.com".into(),
+            slot: slot.clone(),
+            profile: profiles.stored(&work).unwrap(),
+            verbose: false,
+            quiet: true,
+            interactive: false,
+        };
+        let jar = |value: &str| {
+            let mut jar = Jar::new();
+            jar.set_cookie(&format!("_bright-policy_session={value}"));
+            jar
+        };
+        bundle::update(&store, &slot, &ctx.account, |b| b.jar = Some(jar("stored"))).unwrap();
+        let mut portal = Portal::open(&ctx).unwrap();
+        portal.http.jar = jar("rotated");
+        for (reason, fails) in [
+            (bundle::GONE, false),
+            (bundle::ACCOUNT_MISMATCH, false),
+            (Reason::KeyNotRead, true),
+        ] {
+            store.1.set(Some(reason));
+            assert_eq!(portal.save().is_err(), fails, "{reason:?}");
+            let kept = store.load(&slot).unwrap().unwrap().jar;
+            assert!(kept == Some(jar("stored")), "{reason:?}");
+        }
+    }
+
+    /// A message names the profile as it is called when it is printed.
+    #[test]
+    fn a_command_is_named_for_the_profile_as_it_is_called_now() {
+        let dir = std::env::temp_dir().join(format!("kin-called-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ConfigStore::new("kin")
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(dir.clone());
+        let name = |n| ProfileName::parse(n).unwrap();
+        let change = |change: &dyn Fn(&mut Profiles)| {
+            crate::config::update(&config, |cfg| {
+                change(&mut cfg.profiles);
+                Ok(cfg.profiles.clone())
+            })
+            .unwrap()
+        };
+        let before = change(&|p| {
+            p.add(name("work"));
+        });
+        let work = before.stored(&name("work")).unwrap();
+        assert_eq!(command(&config, &work), "kin --profile work");
+        change(&|p| {
+            p.rename(&name("work"), &name("office")).unwrap();
+            p.add(name("work"));
+        });
+        assert_eq!(command(&config, &work), "kin --profile office");
+        change(&|p| {
+            p.remove(&name("office"));
+        });
+        assert_eq!(command(&config, &work), "kin --profile <NAME>");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

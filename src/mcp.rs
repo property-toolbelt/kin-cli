@@ -42,10 +42,10 @@
 //! without the session, so no tool returns one, and the payments page's embedded
 //! form is never read or posted.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pk_cli_auth::profile::Slot;
-use pk_cli_config::profile::{self, ProfileName};
+use pk_cli_config::profile::{self, ProfileName, Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{resolve, CliError, Reason};
 use pk_cli_mcp::{
@@ -68,17 +68,15 @@ use crate::session::{self, page_for_term, parse_term, signed_in_body, TermSel, B
 const PORTAL: &str = "/kin_portal";
 
 /// The tools `kin mcp` serves, for `profile` (`kin mcp --profile <NAME>`).
-/// Nothing here reads the config or the keychain: a client lists tools before
-/// anyone has signed in, and with no profile named.
+/// Nothing here reads the keychain, and a config that does not read is no error:
+/// a client lists tools before anyone has signed in, and with no profile named.
 pub fn tools(profile: Option<String>) -> Result<KinTools<LivePortal<Store>>, CliError> {
-    let shown = profile.clone();
     Ok(KinTools::new(LivePortal::new(
         BASE,
         Store::for_server(BIN)?,
         ConfigStore::new(BIN),
         profile,
-    ))
-    .signing_in_as(shown.as_deref()))
+    )))
 }
 
 /// The one way a tool reaches Kin: a signed-in page's HTML. It offers no way to send
@@ -87,6 +85,11 @@ pub trait Reads {
     fn page(&self, path: &str) -> Result<String, CliError>;
     /// The configured default policy, read on each call.
     fn default_policy(&self) -> Result<Option<String>, CliError>;
+    /// `kin --profile <NAME>`, the start of every command a message names, with the
+    /// name the profile has now: its old one can be another login's.
+    fn command(&self) -> String {
+        format!("{BIN} --profile <NAME>")
+    }
     /// Whether the server can act for a login at all; checked before every call.
     fn ready(&self) -> Result<(), ToolError> {
         Ok(())
@@ -100,6 +103,9 @@ pub struct LivePortal<V> {
     config: ConfigStore,
     /// `--profile`, as given when the server started.
     profile: Option<String>,
+    /// The profile that name was when it was first looked up. The server acts
+    /// for that one after a rename, and never for another that gets its name.
+    pinned: OnceLock<StoredProfile>,
     rotated: Mutex<Rotated>,
 }
 
@@ -142,13 +148,22 @@ impl Rotated {
 
 impl<V> LivePortal<V> {
     pub fn new(base: &str, vault: V, config: ConfigStore, profile: Option<String>) -> Self {
-        Self {
+        let server = Self {
             base: base.to_string(),
             vault,
             config,
             profile,
+            pinned: OnceLock::new(),
             rotated: Mutex::default(),
+        };
+        // The profile is looked up as the server starts: by the first call it can
+        // have been renamed, and its name be another's. It reads the config only.
+        // One that does not read yet, or has no such profile, is tried again on
+        // each call.
+        if let (Some(given), Ok(cfg)) = (&server.profile, server.config.load::<Config>()) {
+            let _ = server.named(given, &cfg.profiles);
         }
+        server
     }
 
     fn lock(&self) -> MutexGuard<'_, Rotated> {
@@ -159,12 +174,11 @@ impl<V> LivePortal<V> {
     /// kept. Reads the config only: no keychain.
     fn login(&self) -> Result<(ProfileName, Settings, Slot), CliError> {
         let cfg = self.settings()?;
-        if let Err(e) = self.chosen(&cfg) {
-            return Err(CliError::Usage(e.message().to_string()));
-        }
-        let name = profile::require(self.profile.as_deref(), &cfg.profiles, BIN)?;
+        let name = self
+            .chosen(&cfg)
+            .map_err(|e| CliError::Usage(e.message().to_string()))?;
         let settings = cfg.settings(&name)?;
-        let slot = session::slot(&cfg.profiles, &name);
+        let slot = session::slot(&cfg.profiles, &name)?;
         Ok((name, settings, slot))
     }
 
@@ -179,8 +193,12 @@ impl<V> LivePortal<V> {
         };
         let problem = match self.profile.as_deref() {
             None => "was started without `--profile`".to_string(),
-            Some(given) => match profile::require(Some(given), &cfg.profiles, BIN) {
+            Some(given) => match self.named(given, &cfg.profiles) {
                 Ok(name) => return Ok(name),
+                Err(_) if self.pinned.get().is_some() => format!(
+                    "was started for profile `{given}`, which was removed or forgotten (`{BIN} auth \
+                     logout --forget`) since"
+                ),
                 Err(_) => format!("was started for profile `{given}`, which is not configured"),
             },
         };
@@ -191,6 +209,16 @@ impl<V> LivePortal<V> {
             "Ask the user to start the server again as `{BIN} mcp --profile <NAME>`; calling \
              again will not help"
         )))
+    }
+
+    /// The name the profile `given` has now.
+    fn named(&self, given: &str, profiles: &Profiles) -> Result<ProfileName, CliError> {
+        if let Some(pinned) = self.pinned.get() {
+            return profiles.holder(pinned);
+        }
+        let name = profile::require(Some(given), profiles, BIN)?;
+        let stored = profiles.stored(&name)?;
+        profiles.holder(self.pinned.get_or_init(|| stored))
     }
 
     fn settings(&self) -> Result<Config, CliError> {
@@ -236,6 +264,22 @@ impl<V: BundleStore> Reads for LivePortal<V> {
         Ok(self.login()?.1.policy)
     }
 
+    fn command(&self) -> String {
+        let name = match self.pinned.get() {
+            Some(pinned) => {
+                let cfg = self.config.load::<Config>().ok();
+                cfg.and_then(|cfg| cfg.profiles.holder(pinned).ok())
+            }
+            // No such profile yet: the name asked for.
+            None => {
+                let given = self.profile.as_deref();
+                given.and_then(|p| ProfileName::parse(p).ok())
+            }
+        };
+        let shown = name.map_or_else(|| "<NAME>".to_string(), |name| name.to_string());
+        format!("{BIN} --profile {shown}")
+    }
+
     fn ready(&self) -> Result<(), ToolError> {
         // A config that does not read is reported by the read itself.
         match self.settings() {
@@ -252,7 +296,7 @@ fn unread(e: &CliError, name: &ProfileName) -> CliError {
     let command = format!("{BIN} --profile {name}");
     match e.reason() {
         // A dialog is open or was denied: no new sign-in helps.
-        Some(Reason::CredentialUnreadable) => CliError::Other(
+        Some(Reason::KeyNotRead) => CliError::Other(
             "the keychain has not let this server read the stored session: ask the user to \
              answer its dialog on this server's computer with Always Allow, then call again"
                 .into(),
@@ -585,45 +629,12 @@ struct PaymentsOut {
 
 /// The toolset `kin mcp` serves.
 pub struct KinTools<R> {
-    server: Server,
     reads: R,
-    /// `kin --profile <NAME>`, the start of every command a message names.
-    command: String,
 }
 
 impl<R: Reads> KinTools<R> {
     pub fn new(reads: R) -> Self {
-        Self::for_command(reads, format!("{BIN} --profile <NAME>"))
-    }
-
-    /// Name `profile` in every command the instructions and the errors give
-    /// (`kin --profile home auth login`): the server acts for that login.
-    pub fn signing_in_as(self, profile: Option<&str>) -> Self {
-        let shown = profile
-            .and_then(|p| ProfileName::parse(p).ok())
-            .map_or_else(|| "<NAME>".to_string(), |p| p.to_string());
-        Self::for_command(self.reads, format!("{BIN} --profile {shown}"))
-    }
-
-    fn for_command(reads: R, command: String) -> Self {
-        let server = Server::new(BIN, env!("CARGO_PKG_VERSION"), "Kin Insurance", "kin")
-            .instructions(format!(
-                "Access here is read-only: no tool can pay a bill, change a policy or its \
-                 coverage, file a claim or change anything at Kin. Signing in spends a one-time \
-                 code, so ask for it only when a tool says it is needed. Amounts are US dollars, \
-                 as decimal strings. Document results name documents and carry no contents or \
-                 links; the user saves one with `{command} documents download <id> -o <path>`. \
-                 Each new server starts from the session last stored, so a lapsed session can \
-                 show on the first call. kin_payments reports what Kin's payments page lists, \
-                 which has shown no paging so far; if Kin cuts a long history short, nothing \
-                 here would say so.",
-            ))
-            .sign_in_command(format!("{command} auth login"));
-        Self {
-            server,
-            reads,
-            command,
-        }
+        Self { reads }
     }
 
     /// The login's policies. No customer has been seen with none, so an empty list is
@@ -822,8 +833,24 @@ const TOOL_NAMES: [&str; 4] = [
 ];
 
 impl<R: Reads> Toolset for KinTools<R> {
+    /// Names no profile: the instructions made from it are given once, at the
+    /// start, and the name can be another login's by the time they are
+    /// followed. An error names it (`call`).
     fn server(&self) -> Server {
-        self.server.clone()
+        let command = format!("{BIN} --profile <NAME>");
+        Server::new(BIN, env!("CARGO_PKG_VERSION"), "Kin Insurance", "kin")
+            .instructions(format!(
+                "Access here is read-only: no tool can pay a bill, change a policy or its \
+                 coverage, file a claim or change anything at Kin. Signing in spends a one-time \
+                 code, so ask for it only when a tool says it is needed. Amounts are US dollars, \
+                 as decimal strings. Document results name documents and carry no contents or \
+                 links; the user saves one with `{command} documents download <id> -o <path>`. \
+                 Each new server starts from the session last stored, so a lapsed session can \
+                 show on the first call. kin_payments reports what Kin's payments page lists, \
+                 which has shown no paging so far; if Kin cuts a long history short, nothing \
+                 here would say so.",
+            ))
+            .sign_in_command(format!("{command} auth login"))
     }
 
     fn tools(&self) -> Vec<ToolDef> {
@@ -882,12 +909,17 @@ impl<R: Reads> Toolset for KinTools<R> {
             "kin_payments" => self.payments(args),
             _ => Err(ToolError::other(format!("unknown tool `{name}`"))),
         };
-        // The shared remedy for these names `kin auth status`, which needs the profile.
+        // The shared remedies name no profile.
         result.map_err(|e| match e.kind() {
+            ErrorKind::Auth => e.with_fix(format!(
+                "Ask the user to run `{} auth login` in a terminal, then call the tool again. Tools \
+                 never sign in or create credentials themselves",
+                self.reads.command()
+            )),
             ErrorKind::Other => e.with_fix(format!(
                 "If it persists, ask the user to check `{} auth status` and `{BIN} --version` in \
                  a terminal",
-                self.command
+                self.reads.command()
             )),
             _ => e,
         })

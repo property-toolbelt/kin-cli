@@ -28,7 +28,7 @@ const PROFILE: &str = "home";
 
 /// Where profile `home` keeps its bundle: the vault entry `home/bundle`.
 fn slot() -> Slot {
-    Slot::Vault(format!("{PROFILE}/bundle"))
+    Slot::Vault(format!("{PROFILE}/bundle").into())
 }
 
 /// A config with profile `home` holding `settings`.
@@ -284,7 +284,6 @@ fn over_as(
         config,
         profile.map(str::to_string),
     ))
-    .signing_in_as(profile)
 }
 
 fn every_tool_call() -> Vec<(&'static str, Value)> {
@@ -518,7 +517,7 @@ fn an_unread_session_says_what_to_do_for_this_profile() {
     let (tools, stub, vault) = signed_in(Arc::new(|_, target| fixtures(target)));
     let secret = || CliError::Auth("someone@example.com".into());
     for (reason, says) in [
-        (Reason::CredentialUnreadable, "answer its dialog"),
+        (Reason::KeyNotRead, "answer its dialog"),
         (Reason::KeychainUnreachable, "restart the MCP server"),
         (bundle::UNREADABLE, "`kin --profile home auth login`"),
     ] {
@@ -697,4 +696,61 @@ fn another_logins_session_is_never_sent() {
     let tools = over(&stub, vault, &home(json!({"username": ACCOUNT})));
     fails_with(&call(&tools, "kin_policies", json!({})), "auth:");
     assert!(stub.seen().is_empty());
+}
+
+/// A server acts for the profile it was started for: under its new name after
+/// a rename, and never for another that got the name since.
+#[test]
+fn a_server_follows_its_profile_and_not_the_name() {
+    let ours = json!({"storage_name": "home", "username": ACCOUNT});
+    let other = json!({"storage_name": "home.0a1b2c3d4e5f6a7b", "username": "other@example.com"});
+    // Also when the name went to another before the first call.
+    for called_first in [true, false] {
+        let (_, stub, vault) = signed_in(Arc::new(|_, t| fixtures(t)));
+        let path = config_file(&home(json!({"username": ACCOUNT})));
+        let tools = KinTools::new(LivePortal::new(
+            &stub.base,
+            vault,
+            ConfigStore::new("kin").with_override(Some(path.clone())),
+            Some(PROFILE.into()),
+        ));
+        let call = || call(&tools, "kin_policies", json!({}));
+        let given = pk_cli_mcp::instructions(&tools);
+        assert!(!given.contains("--profile home"), "{given}");
+        if called_first {
+            assert!(!call().is_error());
+        }
+        let write = |v: Value| std::fs::write(&path, v.to_string()).unwrap();
+        write(json!({"profiles": {"house": ours, "home": other}}));
+        assert!(!call().is_error());
+        // `home` is another login now: no command names it.
+        write(json!({"profiles": {"house": {"storage_name": "home"}, "home": other}}));
+        let said = fails_with(&call(), "auth:");
+        assert!(said.contains("`kin --profile house auth login"), "{said}");
+        assert!(!said.contains("--profile home"), "{said}");
+        // Removed, or forgotten, which gives it another storage name.
+        write(json!({"profiles": {"home": other}}));
+        let said = fails_with(&call(), "usage");
+        assert!(said.contains("removed or forgotten"), "{said}");
+        assert!(said.contains("start the server again"), "{said}");
+    }
+}
+
+/// A config that does not read as the server starts, or has no such profile yet,
+/// is looked at again on each call.
+#[test]
+fn a_server_started_before_its_profile_finds_it_later() {
+    let (_, stub, vault) = signed_in(Arc::new(|_, t| fixtures(t)));
+    let path = config_file(&json!({}));
+    std::fs::write(&path, "{nope").unwrap();
+    let tools = KinTools::new(LivePortal::new(
+        &stub.base,
+        vault,
+        ConfigStore::new("kin").with_override(Some(path.clone())),
+        Some(PROFILE.into()),
+    ));
+    assert!(call(&tools, "kin_policies", json!({})).is_error());
+    let ready = home(json!({"username": ACCOUNT}));
+    std::fs::write(&path, ready.to_string()).unwrap();
+    assert!(!call(&tools, "kin_policies", json!({})).is_error());
 }

@@ -2,7 +2,7 @@
 //!
 //! The password, the portal session and a login parked while it waits for
 //! its one-time code are one JSON value, kept where the profile's
-//! [`Slot`] says: the vault entry `<profile>/bundle` (`~/.config/kin/vault/`,
+//! [`Slot`] says: the vault entry `<storage name>/bundle` (`~/.config/kin/vault/`,
 //! under the vault's one keychain key), or, for the profile that adopted the
 //! sign-in from before profiles, the keychain item it always used (service
 //! `piekstra.kin`, account = the Kin login email), so that item's Always
@@ -13,20 +13,24 @@
 //! [`PasswordView`] is the keychain source of the `SecretResolver`, and
 //! [`ParkedView`] is the `ParkingSlot` the one-time-code login parks in.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pk_cli_auth::otp::{ParkedLogin, ParkingSlot};
 use pk_cli_auth::profile::Slot;
-use pk_cli_auth::vault::{KeyStore, Vault, KEY_UNUSABLE, REMEDY_DELETE_ENTRY};
+use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::vault::{Held, KeyStore, Vault, KEY_UNUSABLE};
+use pk_cli_config::profile::StoredProfile;
+use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::{CredentialStore, KeychainRead, Secret};
 use serde::{Deserialize, Serialize};
 
-use crate::config::normalize_email;
+use crate::config::{normalize_email, Config};
 use crate::jar::Jar;
 
 /// A profile's bundle.
@@ -109,8 +113,9 @@ pub fn is_lost(e: &CliError) -> bool {
 }
 
 /// Give an error about a lost sign-in the commands that mend it. `command` is
-/// the profile's `kin --profile <NAME>`.
-pub fn with_commands(e: CliError, command: &str) -> CliError {
+/// the profile's `kin --profile <NAME>`, and `vault` the directory of the vault:
+/// with its key lost no command lists or removes an entry that no profile has.
+pub fn with_commands(e: CliError, command: &str, vault: &Path) -> CliError {
     match e.reason() {
         Some(r) if r == UNREADABLE => e.with_remedy(format!(
             "run `{command} auth login`, which signs in again and replaces it"
@@ -118,13 +123,15 @@ pub fn with_commands(e: CliError, command: &str) -> CliError {
         // No entry is written either until the last one is gone.
         Some(r) if r == KEY_UNUSABLE => e.with_remedy(format!(
             "run `{command} auth logout --forget`, and the same for every other profile but one \
-             made by `kin profiles adopt` (it is not in the vault), then sign in again"
+             made by `kin profiles adopt` (it is not in the vault), then sign in again. If the key \
+             is still lost then, delete the files in {}, which removes every sign-in kept there",
+            vault.display()
         )),
         _ => e,
     }
 }
 
-/// The vault entry, under `<profile>/`, a profile's bundle is kept in.
+/// The vault entry, under `<storage name>/`, a profile's bundle is kept in.
 pub const ENTRY: &str = "bundle";
 
 /// Where bundles live: the vault or the adopted keychain item in the binary,
@@ -134,6 +141,11 @@ pub trait BundleStore {
     fn load(&self, slot: &Slot) -> Result<Option<Bundle>, CliError>;
     fn save(&self, slot: &Slot, bundle: &Bundle) -> Result<(), CliError>;
     fn delete(&self, slot: &Slot) -> Result<bool, CliError>;
+    /// Run a read and the write that follows from it, with no other command's
+    /// write in between.
+    fn locked(&self, run: &mut dyn FnMut() -> Result<(), CliError>) -> Result<(), CliError> {
+        run()
+    }
 }
 
 /// The binary's store: the keychain service `piekstra.kin` for the adopted
@@ -179,6 +191,26 @@ impl Store {
         })
     }
 
+    /// What is in `slot`: nothing, a bundle, or one that is lost ([`is_lost`]). An
+    /// error is the keychain's not having given it.
+    pub fn held(&self, slot: &Slot) -> Result<Held<Bundle>, CliError> {
+        match self.load(slot) {
+            Ok(None) => Ok(Held::Nothing),
+            Ok(Some(bundle)) => Ok(Held::Is(bundle)),
+            Err(e) if is_lost(&e) => Ok(Held::Lost(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a sign-in to `slot` could be stored, before a password is read or
+    /// a code is sent.
+    pub fn before_signin(&self, slot: &Slot) -> Result<(), CliError> {
+        match slot {
+            Slot::Vault(_) => self.vault.before_signin(),
+            Slot::Keychain(_) => self.keychain.reach().failure().map_or(Ok(()), Err),
+        }
+    }
+
     /// `auth logout --forget`: delete the bundle in `slot`, and the vault's key
     /// with the last entry. An entry no profile names (an unfinished rename's)
     /// still needs the key, so the vault itself decides, under its lock.
@@ -197,16 +229,14 @@ impl BundleStore for Store {
     }
     fn load(&self, slot: &Slot) -> Result<Option<Bundle>, CliError> {
         let stored = match (slot, &self.bounded) {
-            (Slot::Keychain(account), Some(bounded)) => bounded.get(account)?,
-            (Slot::Keychain(account), None) => self.keychain.get(account)?,
-            (Slot::Vault(entry), _) => self.vault.get(entry).map_err(|e| {
-                if e.remedy() == Some(REMEDY_DELETE_ENTRY) {
-                    unreadable()
-                } else {
-                    e
-                }
-            })?,
-        };
+            (Slot::Keychain(account), Some(bounded)) => bounded.get(account),
+            (Slot::Keychain(account), None) => self.keychain.get(account),
+            (Slot::Vault(entry), _) => self.vault.get(entry.own()?),
+        }
+        .map_err(|e| match e.reason() {
+            Some(Reason::CredentialUnreadable) => unreadable(),
+            _ => e,
+        })?;
         stored.as_ref().map(decode).transpose()
     }
     fn save(&self, slot: &Slot, bundle: &Bundle) -> Result<(), CliError> {
@@ -283,7 +313,7 @@ impl BoundedItem {
 /// The reason is the one the vault gives for the same.
 fn unanswered() -> CliError {
     CliError::Auth("the keychain has not yet answered whether kin may read its item".into())
-        .because(Reason::CredentialUnreadable)
+        .because(Reason::KeyNotRead)
         .with_remedy("answer the keychain dialog, choosing Always Allow, then try again")
 }
 
@@ -333,8 +363,30 @@ pub fn update(
     account: &str,
     change: impl FnOnce(&mut Bundle),
 ) -> Result<(), CliError> {
-    let stored = store.load(slot)?;
-    apply(store, slot, account, stored, change)
+    let mut change = Some(change);
+    store.locked(&mut || {
+        let stored = store.load(slot)?;
+        match change.take() {
+            Some(change) => apply(store, slot, account, stored, change),
+            None => Ok(()),
+        }
+    })
+}
+
+/// [`update`] for a command that only read: it keeps up the session it used. A
+/// profile that was removed ([`GONE`]) or is another login's by now
+/// ([`ACCOUNT_MISMATCH`]) keeps nothing, and that is no failure: what was read
+/// was the login's the command started for.
+pub fn write_back(
+    store: &dyn BundleStore,
+    slot: &Slot,
+    account: &str,
+    change: impl FnOnce(&mut Bundle),
+) -> Result<(), CliError> {
+    match update(store, slot, account, change) {
+        Err(e) if [Some(GONE), Some(ACCOUNT_MISMATCH)].contains(&e.reason()) => Ok(()),
+        written => written,
+    }
 }
 
 /// Store login `account`'s password, for a sign-in: as [`update`], but a bundle
@@ -345,9 +397,12 @@ pub fn store_password(
     account: &str,
     password: String,
 ) -> Result<(), CliError> {
-    let stored = readable(store.load(slot))?;
-    apply(store, slot, account, stored, |b| {
-        b.password = Some(password)
+    store.locked(&mut || {
+        let stored = readable(store.load(slot))?;
+        let password = password.clone();
+        apply(store, slot, account, stored, |b| {
+            b.password = Some(password)
+        })
     })
 }
 
@@ -359,7 +414,8 @@ pub fn readable(loaded: Result<Option<Bundle>, CliError>) -> Result<Option<Bundl
     }
 }
 
-fn apply(
+/// [`update`] of what was `stored`, for a caller that looked at it.
+pub(crate) fn apply(
     store: &dyn BundleStore,
     slot: &Slot,
     account: &str,
@@ -377,6 +433,75 @@ fn apply(
     } else {
         bundle.account = Some(normalize_email(account));
         store.save(slot, &bundle)
+    }
+}
+
+/// The reason of a write refused because the profile was removed meanwhile.
+pub const GONE: Reason = Reason::Provider("profile_removed");
+
+/// The reason of a write refused because the profile is now for another Kin
+/// login than the one the command started for.
+pub const ACCOUNT_MISMATCH: Reason = Reason::AccountMismatch;
+
+/// The store for one command as one login: it writes under the refresh lock,
+/// and only while its profile is there and still that login's. A removal, or a
+/// sign-in as another login, stays as it was.
+pub struct Guarded<'a> {
+    pub store: Store,
+    pub config: &'a ConfigStore,
+    pub lock: RefreshLock,
+    pub profile: StoredProfile,
+    /// The login the command started for.
+    pub account: Option<String>,
+    /// Set while this holds the lock, which cannot be taken twice.
+    pub held: Cell<bool>,
+}
+
+impl Guarded<'_> {
+    pub(crate) fn check(&self) -> Result<(), CliError> {
+        let cfg: Config = self.config.load()?;
+        let name = (cfg.profiles.holder(&self.profile)).map_err(|e| e.because(GONE))?;
+        let now = cfg.settings(&name)?.username;
+        let same = |a: &Option<String>| a.as_deref().map(normalize_email);
+        if same(&now) == same(&self.account) {
+            return Ok(());
+        }
+        Err(CliError::Auth(format!(
+            "profile `{name}` was changed to another Kin login while this command ran; nothing \
+             was stored"
+        ))
+        .because(ACCOUNT_MISMATCH)
+        .with_remedy(format!(
+            "check the profile's username with `kin --profile {name} config show`, then run the \
+             command again"
+        )))
+    }
+}
+
+impl BundleStore for Guarded<'_> {
+    fn service(&self) -> &str {
+        self.store.service()
+    }
+    fn load(&self, slot: &Slot) -> Result<Option<Bundle>, CliError> {
+        self.store.load(slot)
+    }
+    fn save(&self, slot: &Slot, bundle: &Bundle) -> Result<(), CliError> {
+        self.locked(&mut || self.store.save(slot, bundle))
+    }
+    fn delete(&self, slot: &Slot) -> Result<bool, CliError> {
+        self.store.delete(slot)
+    }
+    fn locked(&self, run: &mut dyn FnMut() -> Result<(), CliError>) -> Result<(), CliError> {
+        if self.held.get() {
+            return run();
+        }
+        self.lock.store_signin(|| {
+            self.check()?;
+            self.held.set(true);
+            let done = run();
+            self.held.set(false);
+            done
+        })
     }
 }
 
@@ -424,6 +549,248 @@ impl ParkingSlot for ParkedView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config with the profile `work` for `someone@example.com`, a vault with
+    /// its key in memory, and the store of a command that runs as it.
+    struct World {
+        dir: std::path::PathBuf,
+        config: ConfigStore,
+        keys: Arc<pk_cli_auth::vault::MemoryKeys>,
+    }
+
+    const ME: &str = "someone@example.com";
+
+    impl World {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("kin-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let config = ConfigStore::new("kin")
+                .with_override(Some(dir.join("config.json")))
+                .with_lock_dir(dir.clone());
+            let w = World {
+                dir,
+                config,
+                keys: Arc::default(),
+            };
+            w.change(|cfg| {
+                cfg.profiles.add(name_of("work"));
+                cfg.update_settings(&name_of("work"), |s| s.set("username", ME))
+            });
+            w
+        }
+
+        fn change(&self, change: impl FnOnce(&mut Config) -> Result<(), CliError>) {
+            crate::config::update(&self.config, change).unwrap();
+        }
+
+        fn store(&self, keys: impl KeyStore + 'static) -> (Guarded<'_>, Slot) {
+            let cfg: Config = self.config.load().unwrap();
+            let vault = Vault::new(keys, self.dir.join("vault"));
+            let store = Guarded {
+                // Never used: the profile's bundle is in the vault.
+                store: Store::new(CredentialStore::new("piekstra.kin.hermetic-tests"), vault),
+                config: &self.config,
+                lock: RefreshLock::for_test(),
+                profile: cfg.profiles.stored(&name_of("work")).unwrap(),
+                account: Some(ME.into()),
+                held: Cell::default(),
+            };
+            let slot = crate::session::slot(&cfg.profiles, &name_of("work")).unwrap();
+            (store, slot)
+        }
+    }
+
+    fn name_of(n: &str) -> pk_cli_config::profile::ProfileName {
+        pk_cli_config::profile::ProfileName::parse(n).unwrap()
+    }
+
+    /// What a command stores goes to its profile also after a rename, and
+    /// nowhere once the profile was removed or is for another login.
+    #[test]
+    fn a_command_stores_only_for_the_login_it_started_for() {
+        let w = World::new("guarded");
+        let (store, slot) = w.store(w.keys.clone());
+        let keep = |password: &str| store_password(&store, &slot, ME, password.into());
+        let kept = || load(&store, &slot, ME).unwrap().unwrap().password;
+        keep("one").unwrap();
+
+        w.change(|cfg| {
+            cfg.profiles.rename(&name_of("work"), &name_of("office"))?;
+            cfg.profiles.add(name_of("work"));
+            Ok(())
+        });
+        keep("two").unwrap();
+        assert_eq!(kept().as_deref(), Some("two"));
+
+        let login = |email: &str| {
+            w.change(|cfg| cfg.update_settings(&name_of("office"), |s| s.set("username", email)))
+        };
+        login("other@example.com");
+        let e = keep("three").unwrap_err();
+        assert_eq!((e.exit_code(), e.reason()), (3, Some(ACCOUNT_MISMATCH)));
+        login(ME);
+
+        w.change(|cfg| {
+            cfg.profiles.remove(&name_of("office"));
+            Ok(())
+        });
+        assert_eq!(keep("four").unwrap_err().reason(), Some(GONE));
+        assert_eq!(kept().as_deref(), Some("two"));
+        std::fs::remove_dir_all(&w.dir).unwrap();
+    }
+
+    /// Every session a logout deletes is ended, also one stored meanwhile. The
+    /// password stays without `--forget`. Another login's bundle, and one whose
+    /// key was not given, are not touched.
+    #[test]
+    fn a_logout_ends_every_session_it_deletes() {
+        use pk_cli_auth::vault::Refusal;
+        let jar = |value: &str| {
+            let mut jar = Jar::new();
+            jar.set_cookie(&format!("{}={value}", crate::jar::SESSION_COOKIE));
+            jar
+        };
+        for forget in [false, true] {
+            let w = World::new(&format!("logout-{forget}"));
+            let (store, slot) = w.store(w.keys.clone());
+            store_password(&store, &slot, ME, "kept".into()).unwrap();
+            let sign_in = |value: &str| {
+                let jar = jar(value);
+                update(&store.store, &slot, ME, |b| b.jar = Some(jar)).unwrap()
+            };
+            sign_in("first");
+            let ended = RefCell::new(Vec::new());
+            let end = |jar: &Jar| {
+                if ended.borrow().is_empty() {
+                    sign_in("second");
+                }
+                ended.borrow_mut().push(jar.clone());
+                true
+            };
+            for how in Refusal::ALL {
+                w.keys.refuse(how);
+                let (fresh, _) = w.store(w.keys.clone());
+                let e = crate::session::sign_out(&fresh, &slot, ME, forget, &end).unwrap_err();
+                assert!(e.key_not_given(), "{how:?}: {e}");
+                w.keys.reconnect();
+            }
+            let done = crate::session::sign_out(&store, &slot, ME, forget, &end).unwrap();
+            assert_eq!(done.ended, Some(true));
+            assert!(ended.take() == [jar("first"), jar("second")]);
+            let left = load(&store, &slot, ME).unwrap();
+            assert_eq!(left.is_none(), forget);
+            assert!(left.is_none_or(|b| b.jar.is_none() && b.password.is_some()));
+
+            // Another login's by now.
+            let theirs = jar("theirs");
+            update(&store.store, &slot, "new@example.com", |b| {
+                b.jar = Some(theirs)
+            })
+            .unwrap();
+            let ended = Cell::new(0);
+            let end = |_: &Jar| {
+                ended.set(ended.get() + 1);
+                true
+            };
+            crate::session::sign_out(&store, &slot, ME, forget, &end).unwrap();
+            // `--forget` deletes it, so it is ended too.
+            let left = load(&store, &slot, "new@example.com").unwrap();
+            assert_eq!((left.is_none(), ended.get()), (forget, usize::from(forget)));
+            std::fs::remove_dir_all(&w.dir).unwrap();
+        }
+    }
+
+    /// One sign-out Kin did not confirm is said, also beside one that it did.
+    #[test]
+    fn a_sign_out_that_is_not_confirmed_is_said() {
+        use crate::session::{sign_out, sign_out_note};
+        let w = World::new("unconfirmed");
+        let (store, slot) = w.store(w.keys.clone());
+        let sign_in = |value: &str| {
+            let mut jar = Jar::new();
+            jar.set_cookie(&format!("{}={value}", crate::jar::SESSION_COOKIE));
+            update(&store.store, &slot, ME, |b| b.jar = Some(jar)).unwrap()
+        };
+        for confirmed in [[true, false], [false, true]] {
+            sign_in("first");
+            let asked = Cell::new(0);
+            let end = |_: &Jar| {
+                let n = asked.replace(asked.get() + 1);
+                if n == 0 {
+                    sign_in("second");
+                }
+                confirmed[n]
+            };
+            let done = sign_out(&store, &slot, ME, false, &end).unwrap();
+            assert_eq!((asked.get(), done.ended), (2, Some(false)));
+            let (said, warning) = sign_out_note(&done);
+            assert_eq!(said, "session cleared");
+            assert!(warning.unwrap().contains("did not confirm"));
+        }
+        sign_in("last");
+        let done = sign_out(&store, &slot, ME, false, &|_| true).unwrap();
+        assert_eq!(sign_out_note(&done), ("signed out of Kin", None));
+        let done = sign_out(&store, &slot, ME, false, &|_| panic!("ended")).unwrap();
+        assert_eq!(sign_out_note(&done), ("session cleared", None));
+        // Gone unread, it is said too.
+        sign_in("lost");
+        w.keys.forget();
+        let (fresh, _) = w.store(w.keys.clone());
+        let done = sign_out(&fresh, &slot, ME, true, &|_| panic!("ended")).unwrap();
+        assert!(sign_out_note(&done).1.unwrap().contains("did not read"));
+        std::fs::remove_dir_all(&w.dir).unwrap();
+    }
+
+    /// With the key lost no command removes an entry no profile has, so the
+    /// remedy says where the files are.
+    #[test]
+    fn a_lost_keys_remedy_names_the_vaults_directory() {
+        let w = World::new("lost-remedy");
+        let (store, slot) = w.store(w.keys.clone());
+        store_password(&store, &slot, ME, "x".into()).unwrap();
+        w.keys.forget();
+        let (store, _) = w.store(w.keys.clone());
+        let e = with_commands(store.load(&slot).unwrap_err(), "kin --profile work", &w.dir);
+        assert_eq!(e.reason(), Some(KEY_UNUSABLE));
+        let says = e.remedy().unwrap();
+        assert!(
+            says.contains("`kin --profile work auth logout --forget`"),
+            "{says}"
+        );
+        assert!(says.contains(&w.dir.display().to_string()), "{says}");
+        assert!(says.contains("removes every sign-in kept there"), "{says}");
+        std::fs::remove_dir_all(&w.dir).unwrap();
+    }
+
+    /// A key that was not given is not lost: a logout and a new sign-in stop
+    /// there, and what is stored stays.
+    #[test]
+    fn a_key_that_is_not_given_is_not_a_lost_sign_in() {
+        use pk_cli_auth::vault::Refusal;
+        let w = World::new("refused");
+        let (given, slot) = w.store(w.keys.clone());
+        store_password(&given, &slot, ME, "kept".into()).unwrap();
+        for how in Refusal::ALL.map(Some).into_iter().chain([None]) {
+            match how {
+                Some(how) => w.keys.refuse(how),
+                None => w.keys.cut_off(),
+            }
+            let (store, slot) = w.store(w.keys.clone());
+            let e = store.store.before_signin(&slot).unwrap_err();
+            assert!(e.key_not_given(), "{how:?}: {e}");
+            assert!(store.store.held(&slot).unwrap_err().key_not_given());
+            let e = store_password(&store, &slot, ME, "new".into()).unwrap_err();
+            assert!(e.key_not_given(), "{how:?}: {e}");
+            w.keys.reconnect();
+        }
+        let kept = load(&given, &slot, ME).unwrap().unwrap().password;
+        assert_eq!(kept.as_deref(), Some("kept"));
+        // With the key gone it is lost.
+        let (store, slot) = w.store(pk_cli_auth::vault::MemoryKeys::new());
+        assert!(is_lost(&load(&store, &slot, ME).unwrap_err()));
+        std::fs::remove_dir_all(&w.dir).unwrap();
+    }
 
     #[test]
     fn the_parked_view_meets_the_slot_contract() {
@@ -659,7 +1026,7 @@ mod tests {
             let e = load(&store, &at, email).unwrap_err();
             assert!(is_lost(&e), "{e:?}");
             assert!(!format!("{e:?}").contains("dummy-fragment"), "{e:?}");
-            let shown = with_commands(e, "kin --profile work").to_string();
+            let shown = with_commands(e, "kin --profile work", Path::new("/vault")).to_string();
             assert!(shown.contains("`kin --profile work auth login`"), "{shown}");
             // Nothing but a sign-in writes over it.
             assert!(update(&store, &at, email, |b| b.jar = None).is_err());
@@ -716,7 +1083,7 @@ mod tests {
         let item = BoundedItem::new(keychain.clone(), wait);
         for _ in 0..3 {
             let e = item.get(EMAIL).unwrap_err();
-            assert_eq!(e.reason(), Some(Reason::CredentialUnreadable));
+            assert_eq!(e.reason(), Some(Reason::KeyNotRead));
         }
         assert_eq!(keychain.reads(), 1, "one dialog, however many calls");
         press.send(()).unwrap();

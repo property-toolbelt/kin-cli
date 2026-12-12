@@ -1,15 +1,18 @@
 //! `kin` — read-only CLI for the Kin Insurance customer portal
 //! (conforms to piekstra-cli/1).
 
+use std::cell::Cell;
 use std::io::Write;
+use std::sync::OnceLock;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use pk_cli_auth::otp::CodeArgs;
 use pk_cli_auth::profile::Slot;
+use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::{AuthMethod, AuthStatus, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_config::profile::command::ProfilesCommand;
-use pk_cli_config::profile::{ProfileArg, ProfileName};
+use pk_cli_config::profile::{ProfileArg, ProfileName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{output, resolve, CliError, CommonArgs, Paged, RangeArgs};
@@ -17,7 +20,7 @@ use pk_cli_documents::{fs_safe, verify_download, Document, DownloadBatch, SavedD
 use pk_cli_secrets::{CredentialStore, OnePassword, OpArgs, Secret, SecretSourceArgs};
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
 
-use kin::bundle::{self, BundleStore, Store};
+use kin::bundle::{self, BundleStore, Guarded, Store};
 use kin::config::{self, Config, Settings};
 use kin::parse;
 use kin::session::{self, page_for_term, parse_term, Ctx, Portal, TermSel, BIN};
@@ -79,7 +82,8 @@ enum AuthCmd {
     /// Report credential and session state (auth-status/v1).
     Status(StatusArgs),
     /// Sign out; --forget also removes the profile's stored password and
-    /// settings, and the `kin mcp --http` bearer token.
+    /// settings, and the `kin mcp --http` bearer token. A running `kin mcp` of
+    /// the profile must be started again after it.
     Logout(LogoutArgs),
     /// Store the password without signing in (rotation / headless setup).
     SetCredential(SetCredentialArgs),
@@ -193,9 +197,12 @@ enum PaymentsCmd {
 fn main() {
     let cli = Cli::parse();
     // A sign-in that can no longer be read names this profile's way out.
-    let shown = cli.profile.profile.as_deref().unwrap_or("<NAME>");
-    let command = format!("{BIN} --profile {shown}");
-    if let Err(e) = run(&cli).map_err(|e| bundle::with_commands(e, &command)) {
+    let command = || match ACTIVE.get() {
+        Some(profile) => session::command(&ConfigStore::new(BIN), profile),
+        None => format!("{BIN} --profile <NAME>"),
+    };
+    let vault = pk_cli_auth::vault::default_dir(BIN).unwrap_or_default();
+    if let Err(e) = run(&cli).map_err(|e| bundle::with_commands(e, &command(), &vault)) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
 }
@@ -212,6 +219,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     config: &store,
                     keychain: &keychain,
                     vault: &vault,
+                    lock: &|| RefreshLock::for_binary(BIN),
                     quiet: cli.common.quiet,
                 },
                 &cli.common,
@@ -286,27 +294,54 @@ struct Profile {
     name: ProfileName,
     settings: Settings,
     slot: Slot,
+    stored: StoredProfile,
 }
 
 fn profile(cli: &Cli, store: &ConfigStore) -> Result<Profile, CliError> {
     let cfg: Config = store.load()?;
     let name = cli.profile.require(&cfg.profiles, BIN)?;
     let settings = cfg.settings(&name)?;
-    let slot = session::slot(&cfg.profiles, &name);
+    let slot = session::slot(&cfg.profiles, &name)?;
+    let stored = cfg.profiles.stored(&name)?;
+    let _ = ACTIVE.set(stored.clone());
     Ok(Profile {
         name,
         settings,
         slot,
+        stored,
     })
 }
 
-fn ctx<'a>(cli: &Cli, p: &'a Profile, store: &'a dyn BundleStore, account: String) -> Ctx<'a> {
+/// The store, with every write for `p` refused once it is removed or is another
+/// login's.
+fn guarded<'a>(config: &'a ConfigStore, p: &Profile) -> Result<Guarded<'a>, CliError> {
+    Ok(Guarded {
+        store: Store::for_binary(BIN)?,
+        config,
+        lock: RefreshLock::for_binary(BIN)?,
+        profile: p.stored.clone(),
+        account: p.settings.username.clone(),
+        held: Cell::default(),
+    })
+}
+
+/// The profile this run acts as, for a message at its end.
+static ACTIVE: OnceLock<StoredProfile> = OnceLock::new();
+
+fn ctx<'a>(
+    cli: &Cli,
+    p: &'a Profile,
+    config: &'a ConfigStore,
+    store: &'a dyn BundleStore,
+    account: String,
+) -> Ctx<'a> {
     Ctx {
         store,
         cfg: &p.settings,
         account,
         slot: p.slot.clone(),
-        profile: p.name.clone(),
+        profile: p.stored.clone(),
+        config,
         verbose: cli.common.verbose,
         quiet: cli.common.quiet,
         interactive: cli.common.interactive(),
@@ -349,12 +384,13 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             })?;
             if username.is_some() || channel.is_some() {
                 let cfg =
-                    config::store_login(store, &name, username.as_deref(), channel.as_deref())?;
-                p.settings = cfg.settings(&name)?;
+                    config::store_login(store, &p.stored, username.as_deref(), channel.as_deref())?;
+                p.settings = cfg.settings(&cfg.profiles.holder(&p.stored)?)?;
             }
             let account = session::account(&p.settings, &name, None)?;
-            let creds = Store::for_binary(BIN)?;
-            let c = ctx(cli, &p, &creds, account);
+            let creds = guarded(store, &p)?;
+            creds.store.before_signin(&p.slot)?;
+            let c = ctx(cli, &p, store, &creds, account);
 
             if let Some(code) = code {
                 let jar = session::login(&c, None, Some(&code))?;
@@ -402,18 +438,18 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let mut status = AuthStatus::new(true, false, AuthMethod::Password);
             status.username = account.clone();
             if let Some(account) = account {
-                let creds = Store::for_binary(BIN)?;
+                let creds = guarded(store, &p)?;
                 let b = bundle::load(&creds, &p.slot, &account)?.unwrap_or_default();
                 status.credential_in_keychain = Some(b.password.is_some());
                 status.authenticated = b.has_session();
                 if b.parked.is_some() && !cli.common.quiet {
                     eprintln!(
-                        "a login is waiting for its code: `{BIN} --profile {} auth login --code <CODE>`",
-                        p.name
+                        "a login is waiting for its code: `{} auth login --code <CODE>`",
+                        session::command(store, &p.stored)
                     );
                 }
                 if args.verify && b.has_session() {
-                    let c = ctx(cli, &p, &creds, account);
+                    let c = ctx(cli, &p, store, &creds, account);
                     let mut http = kin::client::Http::new(b.jar.unwrap_or_default(), c.verbose)?;
                     let page = http.get_following("/kin_portal")?;
                     let valid = page.status == 200 && parse::is_signed_in(&page.body);
@@ -422,7 +458,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     if valid {
                         let jar = http.jar.clone();
                         // Not if an `auth logout` took the session meanwhile.
-                        bundle::update(&creds, &c.slot, &c.account, |b| {
+                        bundle::write_back(&creds, &c.slot, &c.account, |b| {
                             if b.jar.is_some() {
                                 b.jar = Some(jar);
                             }
@@ -443,42 +479,46 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 }
                 return Ok(());
             }
-            let creds = Store::for_binary(BIN)?;
-            let remote = match account {
-                Some(account) => {
-                    let c = ctx(cli, &p, &creds, account);
-                    let out = Portal::open(&c).and_then(|mut portal| portal.sign_out());
-                    match out {
-                        // No session to end at Kin; what is left still goes.
-                        Err(e) if args.forget && bundle::is_lost(&e) => false,
-                        out => out?,
-                    }
+            let creds = guarded(store, &p)?;
+            let end = |jar: &Jar| {
+                kin::client::Http::new(jar.clone(), cli.common.verbose)
+                    .is_ok_and(|mut http| session::end(&mut http))
+            };
+            // Without a login there is no session of it, and `--forget` still
+            // removes what is there.
+            let account = account.unwrap_or_default();
+            // Said at once: a later step can fail, and no later run finds the
+            // session again.
+            let sign_out = || {
+                let done = session::sign_out(&creds, &p.slot, &account, args.forget, &end)?;
+                let (said, warning) = session::sign_out_note(&done);
+                if let Some(warning) = warning {
+                    eprintln!("{warning}");
                 }
-                None => false,
+                Ok::<_, CliError>(said)
             };
             let mut token_removed = None;
-            if args.forget {
-                // Signing out took a while: a sign-in another command stored
-                // meanwhile is not this command's to delete. This profile's
-                // settings only: the others are other logins. The profile
-                // stays, empty; `kin profiles remove` drops the name.
-                token_removed = Some(config::forget_login(store, &p.name, &p.settings, || {
-                    creds.forget(&p.slot)?;
+            let said = if args.forget {
+                // Only while the settings are those this command read: a sign-in
+                // another command stored meanwhile is not this command's to
+                // delete. This profile's alone: the others are other logins. The
+                // profile stays, empty; `kin profiles remove` drops the name.
+                let (said, removed) = config::forget_login(store, &p.stored, &p.settings, || {
+                    let said = sign_out()?;
                     // So the next server to start cannot reuse it. A running
-                    // server read the token at its start and keeps it in memory,
-                    // and the variable is beyond this command: the message says
-                    // what those take.
-                    keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)
-                })?);
-            }
+                    // server read the token at its start and keeps it in
+                    // memory, and the variable is beyond this command: the
+                    // message says what those take.
+                    Ok((said, keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?))
+                })?;
+                token_removed = Some(removed);
+                said
+            } else {
+                sign_out()?
+            };
             if !cli.common.quiet {
                 eprintln!(
-                    "{}{}",
-                    if remote {
-                        "signed out of Kin"
-                    } else {
-                        "session cleared"
-                    },
+                    "{said}{}",
                     if args.forget {
                         "; this profile's password and settings removed"
                     } else {
@@ -487,6 +527,10 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 );
                 if let Some(removed) = token_removed {
                     eprintln!("{}", pk_cli_mcp::forget_note(BIN, removed));
+                    eprintln!(
+                        "a running `{BIN} mcp` of this profile, with or without --http, serves it no \
+                         more: sign in, then start it again"
+                    );
                 }
             }
             Ok(())
@@ -495,7 +539,8 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             check_from_env(&args.source)?;
             let p = profile(cli, store)?;
             let account = session::account(&p.settings, &p.name, None)?;
-            let creds = Store::for_binary(BIN)?;
+            let creds = guarded(store, &p)?;
+            creds.store.before_signin(&p.slot)?;
             // Not read with --overwrite, which also replaces one that does not read.
             if !args.overwrite
                 && bundle::load(&creds, &p.slot, &account)?
@@ -587,15 +632,17 @@ fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), Cli
             // The key and value are checked first, so a bad one (plain `gro`
             // as the mailbox) is refused whatever the profile.
             Settings::default().set(key, value)?;
-            let name = profile(cli, store)?.name;
-            config::update(store, |cfg| {
-                cfg.update_settings(&name, |s| s.set(key, value))
+            let p = profile(cli, store)?;
+            config::change(store, &p.stored, |cfg, name| {
+                cfg.update_settings(name, |s| s.set(key, value))
             })
         }
         ConfigCmd::Unset { key } => {
             Settings::default().unset(key)?;
-            let name = profile(cli, store)?.name;
-            config::update(store, |cfg| cfg.update_settings(&name, |s| s.unset(key)))
+            let p = profile(cli, store)?;
+            config::change(store, &p.stored, |cfg, name| {
+                cfg.update_settings(name, |s| s.unset(key))
+            })
         }
     }
 }
@@ -654,8 +701,8 @@ fn pick_policy(
 fn policies(cli: &Cli, cmd: &PoliciesCmd, store: &ConfigStore) -> Result<(), CliError> {
     let p = profile(cli, store)?;
     let account = session::account(&p.settings, &p.name, None)?;
-    let creds = Store::for_binary(BIN)?;
-    let c = ctx(cli, &p, &creds, account);
+    let creds = guarded(store, &p)?;
+    let c = ctx(cli, &p, store, &creds, account);
     let mut portal = Portal::open(&c)?;
     let result = (|| match cmd {
         PoliciesCmd::List => {
@@ -719,8 +766,8 @@ fn documents(cli: &Cli, cmd: &DocumentsCmd, store: &ConfigStore) -> Result<(), C
     }
     let p = profile(cli, store)?;
     let account = session::account(&p.settings, &p.name, None)?;
-    let creds = Store::for_binary(BIN)?;
-    let c = ctx(cli, &p, &creds, account);
+    let creds = guarded(store, &p)?;
+    let c = ctx(cli, &p, store, &creds, account);
     let mut portal = Portal::open(&c)?;
     let result = (|| {
         let policy = match cmd {
@@ -875,8 +922,8 @@ fn payments(cli: &Cli, cmd: &PaymentsCmd, store: &ConfigStore) -> Result<(), Cli
     let PaymentsCmd::List { past, all, policy } = cmd;
     let p = profile(cli, store)?;
     let account = session::account(&p.settings, &p.name, None)?;
-    let creds = Store::for_binary(BIN)?;
-    let c = ctx(cli, &p, &creds, account);
+    let creds = guarded(store, &p)?;
+    let c = ctx(cli, &p, store, &creds, account);
     let mut portal = Portal::open(&c)?;
     let result = (|| {
         let number = pick_policy(&mut portal, &p, policy.as_deref())?;
