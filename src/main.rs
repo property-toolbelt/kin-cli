@@ -487,30 +487,35 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             // Without a login there is no session of it, and `--forget` still
             // removes what is there.
             let account = account.unwrap_or_default();
-            let sign_out = || session::sign_out(&creds, &p.slot, &account, args.forget, &end);
+            // Said at once: a later step can fail, and no later run finds the
+            // session again.
+            let sign_out = || {
+                let done = session::sign_out(&creds, &p.slot, &account, args.forget, &end)?;
+                let (said, warning) = session::sign_out_note(&done);
+                if let Some(warning) = warning {
+                    eprintln!("{warning}");
+                }
+                Ok::<_, CliError>(said)
+            };
             let mut token_removed = None;
-            let done = if args.forget {
+            let said = if args.forget {
                 // Only while the settings are those this command read: a sign-in
                 // another command stored meanwhile is not this command's to
                 // delete. This profile's alone: the others are other logins. The
                 // profile stays, empty; `kin profiles remove` drops the name.
-                let (done, removed) = config::forget_login(store, &p.stored, &p.settings, || {
-                    let done = sign_out()?;
+                let (said, removed) = config::forget_login(store, &p.stored, &p.settings, || {
+                    let said = sign_out()?;
                     // So the next server to start cannot reuse it. A running
                     // server read the token at its start and keeps it in
                     // memory, and the variable is beyond this command: the
                     // message says what those take.
-                    Ok((done, keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?))
+                    Ok((said, keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?))
                 })?;
                 token_removed = Some(removed);
-                done
+                said
             } else {
                 sign_out()?
             };
-            let (said, warning) = session::sign_out_note(&done);
-            if let Some(warning) = warning {
-                eprintln!("{warning}");
-            }
             if !cli.common.quiet {
                 eprintln!(
                     "{said}{}",
