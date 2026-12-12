@@ -424,6 +424,78 @@ mod tests {
     use super::*;
     use pk_cli_core::Reason;
 
+    /// Kin on a local port: the portal page it answers, and the sign-out.
+    fn kin(home: String, sign_out: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, mut buf) = (stream.unwrap(), [0; 8192]);
+                let n = stream.read(&mut buf).unwrap();
+                let answer = match buf[..n].starts_with(b"POST /users/sign_out ") {
+                    true => &sign_out,
+                    false => &home,
+                };
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        base
+    }
+
+    fn answer(status: &str, location: Option<&str>, body: &str) -> String {
+        let location = location.map_or(String::new(), |l| format!("location: {l}\r\n"));
+        format!(
+            "HTTP/1.1 {status}\r\n{location}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// `auth logout` warns unless this says the session is over at Kin.
+    #[test]
+    fn an_end_is_confirmed_by_kin_alone() {
+        let form = r#"<form action="/users/sign_out" method="post"><input type="hidden" name="authenticity_token" value="dummy"></form>"#;
+        let signed_in = answer("200 OK", None, form);
+        let gone = answer("302 Found", Some("/"), "");
+        let refused = answer("422 Unprocessable Entity", None, "");
+        for (what, home, sign_out, over) in [
+            (
+                "no session there",
+                answer("302 Found", Some("/users/sign_in"), ""),
+                &refused,
+                true,
+            ),
+            ("signed out", signed_in.clone(), &gone, true),
+            ("sign-out refused", signed_in.clone(), &refused, false),
+            (
+                "sign-out not redirected",
+                signed_in,
+                &answer("200 OK", None, ""),
+                false,
+            ),
+            (
+                "no form",
+                answer("200 OK", None, "<p>home</p>"),
+                &gone,
+                false,
+            ),
+            (
+                "page failed",
+                answer("500 Internal Server Error", None, ""),
+                &gone,
+                false,
+            ),
+        ] {
+            let mut jar = Jar::default();
+            jar.set_cookie(&format!("{}=dummy; path=/", crate::jar::SESSION_COOKIE));
+            let mut http = Http::at(&kin(home, sign_out.clone()), jar, false).unwrap();
+            assert_eq!(end(&mut http), over, "{what}");
+        }
+        // Nothing to end, and nobody asked.
+        let mut http = Http::at("http://127.0.0.1:9", Jar::default(), false).unwrap();
+        assert!(!end(&mut http));
+    }
+
     #[test]
     fn every_profile_the_config_accepts_is_one_gro_accepts() {
         for setting in ["gro:work", "gro:a", "gro:my.profile_2", "gro:x-y"] {

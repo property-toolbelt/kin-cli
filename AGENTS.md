@@ -45,7 +45,7 @@ started without one is a usage error naming the flag and the profiles.
   under its name. Never build a key from a profile's name.
 - A command keeps the `StoredProfile` it read at its start and finds its
   profile again by that (`Profiles::holder`), never by name: it can be renamed
-  meanwhile and another can get the name. `kin mcp` pins it at the first call.
+  meanwhile and another can get the name. `kin mcp` pins it as it starts (below).
 - Every write of a bundle goes through `bundle::Guarded`: under the refresh
   lock, and only while the profile is there and still for the login the command
   started for (`GONE`, `ACCOUNT_MISMATCH`). `auth logout` ends at Kin every

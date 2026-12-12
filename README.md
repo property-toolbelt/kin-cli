@@ -125,7 +125,10 @@ policy.
 coverage, file a claim or change anything at Kin. Document results name documents and
 carry no link and no contents; you save one with `kin --profile <NAME> documents
 download`. A server acts for one profile, named when it starts; one started without
-`--profile` lists its tools but answers every call by naming the flag.
+`--profile` lists its tools but answers every call by naming the flag. It stays with that
+profile when it is renamed; put the new name where the server is started, since the next start
+uses that. After `profiles remove` or `auth logout --forget`, start the server again (after
+signing in).
 
 **Claude Code.** After `kin --profile home auth login`:
 

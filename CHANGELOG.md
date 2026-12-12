@@ -60,7 +60,13 @@ To go back, install 0.3.0 and put the copy back over `config.json`. A profile ad
 not in it and needs a new sign-in, and one removed since is listed with no sign-in. Without a
 copy, use 0.4.0 to remove each profile added since, and each one `auth logout --forget` was run on
 (add that one again in 0.3.0), and rename the others to the names they had. Do not remove the
-adopted profile: that deletes the sign-in from before profiles.
+adopted profile: that deletes the sign-in from before profiles. If it was adopted with 0.4.0,
+renaming does not help either, so edit `~/.config/kin/config.json` by hand, last and with no `kin`
+running. In `profiles`:
+
+1. Delete the `storage_name` line of the adopted profile, and keep its `legacy_credential`.
+2. When no entry has a `storage_name` any more, delete the first entry, whose key is `this file was
+   written by a newer version of this program; …`. 0.3.0 refuses the file until then.
 
 To go back to 0.2.x, follow "Rolling back" under 0.3.0, which holds for 0.4.0 too.
 
