@@ -3,7 +3,7 @@
 `kin` is a read-only CLI for the Kin Insurance customer portal
 (`app.kin.com`): policies, coverages and deductibles, documents, payments.
 It conforms to the piekstra-cli/1 spec and is built on the `pk-cli-*` crates
-from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.51.0**.
+from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.55.0**.
 
 ## Layout
 
@@ -38,8 +38,21 @@ started without one is a usage error naming the flag and the profiles.
   change to its settings (`config set`/`unset`, or `auth login --username`/
   `--channel`) moves them under it (`Config::update_settings`).
 - A profile's bundle is `Slot::of(&profiles, &name, "bundle")`: the vault
-  entry `<name>/bundle` (`~/.config/kin/vault/`, one keychain key for every
-  profile), or, for the adopted profile, the keychain item it always used.
+  entry `<storage name>/bundle` (`~/.config/kin/vault/`, one keychain key for
+  every profile), or, for the adopted profile, the keychain item it always
+  used. The storage name is drawn when the profile is added and stays through
+  `profiles rename`, which is one config write. One from kin 0.3 is stored
+  under its name. Never build a key from a profile's name.
+- A command keeps the `StoredProfile` it read at its start and finds its
+  profile again by that (`Profiles::holder`), never by name: it can be renamed
+  meanwhile and another can get the name. `kin mcp` pins it at the first call.
+- Every write of a bundle goes through `bundle::Guarded`: under the refresh
+  lock, and only while the profile is there and still for the login the command
+  started for (`GONE`, `ACCOUNT_MISMATCH`). `auth logout` ends at Kin every
+  session it deletes (`Portal::sign_out`).
+- Only `bundle::is_lost` (a key that is gone, a bundle that does not read)
+  counts as a lost sign-in. A key that was not given, with the dialog denied or
+  not answered, stops the command with nothing changed.
 - A bundle names the login email it belongs to (`Bundle::account`; one
   from before profiles belongs to the email its keychain item is named
   after). A profile whose username changed never reads, sends or removes the
@@ -58,7 +71,7 @@ started without one is a usage error naming the flag and the profiles.
   entry, one that does not decrypt too, then the vault's key when no entry is
   left (`Store::forget`, `Vault::clear_if_empty`).
 - Every command a message prints carries `--profile`: the profile's name
-  where it is known (`Ctx::command`), else `<NAME>`.
+  where it is known, as it is called now (`Ctx::command`), else `<NAME>`.
 - Every config write is a locked read-modify-write: `config::update` (the
   forgetting ones in `config.rs` call `ConfigStore::update` themselves),
   which the `profiles` command uses too (`ProfileHost::update`). Never
@@ -94,7 +107,7 @@ Login is password plus a one-time code (email or text). The flow is
 ## One bundle per profile
 
 One JSON value per profile holds the password, the session jar and any
-parked login (`Bundle`): the vault entry `<profile>/bundle` under the vault's
+parked login (`Bundle`): the vault entry `<storage name>/bundle` under the vault's
 one keychain key (`piekstra.kin`, account `vault-key`), or, for the profile
 that adopted the sign-in from before profiles, the keychain item it always
 used (service `piekstra.kin`, account = the login email). One value because

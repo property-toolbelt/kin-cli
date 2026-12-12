@@ -42,10 +42,10 @@
 //! without the session, so no tool returns one, and the payments page's embedded
 //! form is never read or posted.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pk_cli_auth::profile::Slot;
-use pk_cli_config::profile::{self, ProfileName};
+use pk_cli_config::profile::{self, ProfileName, Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{resolve, CliError, Reason};
 use pk_cli_mcp::{
@@ -100,6 +100,9 @@ pub struct LivePortal<V> {
     config: ConfigStore,
     /// `--profile`, as given when the server started.
     profile: Option<String>,
+    /// The profile that name was when it was first looked up. The server acts
+    /// for that one after a rename, and never for another that gets its name.
+    pinned: OnceLock<StoredProfile>,
     rotated: Mutex<Rotated>,
 }
 
@@ -147,6 +150,7 @@ impl<V> LivePortal<V> {
             vault,
             config,
             profile,
+            pinned: OnceLock::new(),
             rotated: Mutex::default(),
         }
     }
@@ -159,12 +163,11 @@ impl<V> LivePortal<V> {
     /// kept. Reads the config only: no keychain.
     fn login(&self) -> Result<(ProfileName, Settings, Slot), CliError> {
         let cfg = self.settings()?;
-        if let Err(e) = self.chosen(&cfg) {
-            return Err(CliError::Usage(e.message().to_string()));
-        }
-        let name = profile::require(self.profile.as_deref(), &cfg.profiles, BIN)?;
+        let name = self
+            .chosen(&cfg)
+            .map_err(|e| CliError::Usage(e.message().to_string()))?;
         let settings = cfg.settings(&name)?;
-        let slot = session::slot(&cfg.profiles, &name);
+        let slot = session::slot(&cfg.profiles, &name)?;
         Ok((name, settings, slot))
     }
 
@@ -179,7 +182,7 @@ impl<V> LivePortal<V> {
         };
         let problem = match self.profile.as_deref() {
             None => "was started without `--profile`".to_string(),
-            Some(given) => match profile::require(Some(given), &cfg.profiles, BIN) {
+            Some(given) => match self.named(given, &cfg.profiles) {
                 Ok(name) => return Ok(name),
                 Err(_) => format!("was started for profile `{given}`, which is not configured"),
             },
@@ -191,6 +194,16 @@ impl<V> LivePortal<V> {
             "Ask the user to start the server again as `{BIN} mcp --profile <NAME>`; calling \
              again will not help"
         )))
+    }
+
+    /// The name the profile `given` has now.
+    fn named(&self, given: &str, profiles: &Profiles) -> Result<ProfileName, CliError> {
+        if let Some(pinned) = self.pinned.get() {
+            return profiles.holder(pinned);
+        }
+        let name = profile::require(Some(given), profiles, BIN)?;
+        let stored = profiles.stored(&name)?;
+        profiles.holder(self.pinned.get_or_init(|| stored))
     }
 
     fn settings(&self) -> Result<Config, CliError> {

@@ -4,7 +4,7 @@
 
 - **Credentials live only in the OS keychain or under its key**, one JSON
   bundle per profile holding the password, the session cookie jar and any
-  login parked for its code: the vault entry `<profile>/bundle` in
+  login parked for its code: the vault entry `<storage name>/bundle` in
   `~/.config/kin/vault/` (owner-only files, XChaCha20-Poly1305, the key in
   the keychain item `vault-key` of service `piekstra.kin`), or, for the
   profile that adopted the sign-in from before profiles, the keychain item

@@ -9,9 +9,12 @@
 //! where it is, and `remove` deletes it and the top-level settings that went
 //! with it.
 
-use pk_cli_auth::vault::{KeyStore, ProfileMove, Vault};
-use pk_cli_config::profile::command::{Change, ProfileHost};
-use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_auth::profile::{remove_vault_leftover, vault_leftovers};
+use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::vault::{KeyStore, ProfileRemoval, Vault};
+use pk_cli_config::profile::command::{Change, DropEntry, ProfileHost};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::{DefaultHelp, Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_cli_secrets::QuietRead;
@@ -26,17 +29,18 @@ pub struct Host<'a> {
     /// profiles is kept.
     pub keychain: &'a dyn KeyStore,
     pub vault: &'a Vault,
+    pub lock: &'a dyn Fn() -> Result<RefreshLock, CliError>,
     pub quiet: bool,
 }
 
 impl Host<'_> {
     /// Files the vault could not decrypt are left as they are; say so.
-    fn note(&self, moved: &ProfileMove) {
-        if moved.unreadable > 0 && !self.quiet {
+    fn note(&self, removed: &ProfileRemoval) {
+        if removed.unreadable > 0 && !self.quiet {
             eprintln!(
                 "{} file(s) in kin's vault ({}) do not decrypt and were left as they are; kin \
                  cannot tell whose they are, so remove them there if you do not need them",
-                moved.unreadable,
+                removed.unreadable,
                 self.vault.dir().display()
             );
         }
@@ -44,6 +48,8 @@ impl Host<'_> {
 }
 
 impl ProfileHost for Host<'_> {
+    type Help = DefaultHelp;
+
     fn bin(&self) -> &str {
         BIN
     }
@@ -66,39 +72,39 @@ impl ProfileHost for Host<'_> {
         config::update(self.config, |cfg| change(&mut cfg.profiles))
     }
 
-    fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
-        let cfg: Config = self.config.load()?;
-        if cfg.profiles.legacy_credential(from).is_some() {
-            // The adopted item stays where it is: the profile points at it,
-            // and renaming a keychain item would ask for a new Always Allow.
-            return Ok(());
-        }
-        let moved = self.vault.rename_profile(from.as_str(), to.as_str())?;
-        self.note(&moved);
-        Ok(())
-    }
-
-    fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
-        match legacy {
-            Some(account) => {
+    /// By name, as kin keeps one entry for a profile: that needs no vault key,
+    /// and a lost one must not keep a profile from being removed.
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+        let delete = || {
+            if let Some(account) = gone.legacy_credential() {
                 self.keychain.delete(account)?;
                 // The top-level settings were that sign-in's; no profile
                 // reads them once it is gone.
-                config::forget_pre_profiles(self.config, name, account)?;
+                config::forget_pre_profiles(self.config, gone, account)?;
             }
-            None => {
-                // By name first: `remove_profile` cannot tell whose an entry is
-                // that does not decrypt, nor list any without the vault's key.
-                self.vault
-                    .delete(&format!("{name}/{}", crate::bundle::ENTRY))?;
-                let moved = self.vault.remove_profile(name.as_str())?;
-                // A vault never written has no key to remove.
-                if self.vault.dir().exists() {
-                    self.vault.clear_if_empty()?;
-                }
-                self.note(&moved);
+            self.vault
+                .remove_entries(gone.storage(), &[crate::bundle::ENTRY])?;
+            // A vault never written has no key to remove.
+            if self.vault.dir().exists() {
+                self.vault.clear_if_empty()?;
             }
-        }
+            Ok(())
+        };
+        (self.lock)()?.forget_then(delete, drop_entry)
+    }
+
+    /// The vault's entries: kin keeps no browser profile, and the keychain
+    /// cannot list an item an adopted profile left.
+    fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        vault_leftovers(self.vault, args, &[], found)
+    }
+
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        self.note(&(self.lock)()?.forget(|| {
+            let removed = remove_vault_leftover(self.vault, left)?;
+            self.vault.clear_if_empty()?;
+            Ok(removed)
+        })?);
         Ok(())
     }
 
@@ -126,6 +132,7 @@ mod tests {
     use pk_cli_auth::profile::Slot;
     use pk_cli_auth::vault::{MemoryKeys, KEY_ACCOUNT};
     use pk_cli_config::profile::command::{run, ProfilesCommand};
+    use pk_cli_config::profile::ProfileName;
     use pk_cli_core::CommonArgs;
     use pk_cli_secrets::Secret;
     use std::path::PathBuf;
@@ -172,22 +179,31 @@ mod tests {
             }
         }
 
-        fn host(&self) -> Host<'_> {
-            Host {
-                config: &self.config,
-                keychain: &self.keychain,
-                vault: &self.vault,
-                quiet: true,
-            }
-        }
-
         fn run(&self, cmd: ProfilesCommand) -> Result<(), CliError> {
             let common = CommonArgs {
                 json: true,
                 quiet: true,
                 ..CommonArgs::default()
             };
-            run(&cmd, &self.host(), &common)
+            let lock = || Ok(RefreshLock::at(self.root.join("lock/refresh.lock")));
+            let host = Host {
+                lock: &lock,
+                config: &self.config,
+                keychain: &self.keychain,
+                vault: &self.vault,
+                quiet: true,
+            };
+            run(&cmd, &host, &common)
+        }
+
+        /// The entry profile `name`'s bundle is kept in.
+        fn entry(&self, name: &str) -> String {
+            self.stored(name).storage().entry(crate::bundle::ENTRY)
+        }
+
+        fn stored(&self, name: &str) -> StoredProfile {
+            let name = ProfileName::parse(name).unwrap();
+            self.cfg().profiles.stored(&name).unwrap()
         }
 
         /// Make config writes fail (the directory read-only) or work again.
@@ -212,14 +228,148 @@ mod tests {
         ProfilesCommand::Add { name: name.into() }
     }
 
+    /// `profiles leftovers` finds what an interrupted rename of kin 0.3 or a
+    /// removed config left, and never what a profile uses, the adopted
+    /// keychain item or an entry that is no profile's.
     #[test]
-    fn add_rename_and_remove_move_the_vault_entries() {
+    fn leftovers_are_only_what_no_profile_uses() {
+        // `work` is from kin 0.3: stored under its own name.
+        let w = World::new(serde_json::json!({
+            "username": OLD,
+            "profiles": {"work": {}, "home": {"legacy_credential": OLD}}
+        }));
+        w.keychain.set(OLD, &Secret::new("{}")).unwrap();
+        let list = || {
+            let mut found = Leftovers::new(BIN, &w.cfg().profiles).unwrap();
+            let lock = || Ok(RefreshLock::at(w.root.join("lock/refresh.lock")));
+            let host = Host {
+                lock: &lock,
+                config: &w.config,
+                keychain: &w.keychain,
+                vault: &w.vault,
+                quiet: true,
+            };
+            host.leftovers(&LeftoversArgs::default(), &mut found)
+                .unwrap();
+            let names = found.list().leftovers.into_iter();
+            names
+                .map(|l| l.storage_name.to_string())
+                .collect::<Vec<_>>()
+        };
+        // An empty vault has no key to ask for.
+        assert!(list().is_empty());
+        assert_eq!(w.vault_keys.reads(), 0);
+
+        w.run(add("second")).unwrap();
+        w.run(ProfilesCommand::Rename {
+            from: "work".into(),
+            to: "office".into(),
+        })
+        .unwrap();
+        let kept = [
+            "work/bundle".to_string(),
+            w.entry("second"),
+            w.entry("home"),
+            "bundle".into(),
+            "_shared/client".into(),
+            "drive/work/token".into(),
+        ];
+        assert_eq!(w.entry("office"), kept[0]);
+        for entry in kept.iter().map(String::as_str).chain([
+            "half-renamed/bundle",
+            "home.0a1b2c3d4e5f6a7b/bundle",
+            "second/bundle",
+        ]) {
+            w.vault.put(entry, &Secret::new("{}")).unwrap();
+        }
+        let left = ["half-renamed", "home.0a1b2c3d4e5f6a7b", "second"];
+        assert_eq!(list(), left);
+
+        let delete = |storage: &str| {
+            w.run(ProfilesCommand::Leftovers(LeftoversArgs {
+                remove: Some(storage.into()),
+                force: true,
+                ..LeftoversArgs::default()
+            }))
+        };
+        let all = w.vault.names().unwrap();
+        for used in &kept {
+            let storage = used.split_once('/').map_or(used.as_str(), |(s, _)| s);
+            assert!(delete(storage).is_err(), "{storage}");
+        }
+        assert!(delete(OLD).is_err());
+        assert!(delete("office").is_err(), "a profile's name is no key");
+        assert_eq!(w.vault.names().unwrap(), all);
+
+        for storage in left {
+            delete(storage).unwrap();
+        }
+        assert!(list().is_empty());
+        let mut kept = kept.to_vec();
+        kept.sort();
+        assert_eq!(w.vault.names().unwrap(), kept);
+        assert!(w.keychain.get(OLD).unwrap().is_some());
+        assert_eq!(w.names(), ["home", "office", "second"]);
+    }
+
+    /// A removal reads no vault key, so neither a lost one nor one that is not
+    /// given keeps a profile.
+    #[test]
+    fn a_remove_needs_no_vault_key() {
+        use pk_cli_core::Reason;
+        struct Refusing(Option<CliError>);
+        impl KeyStore for Refusing {
+            fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+                self.0.clone().map_or(Ok(None), Err)
+            }
+            fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+                panic!("a key was made")
+            }
+            fn delete(&self, _: &str) -> Result<bool, CliError> {
+                panic!("the key was deleted")
+            }
+        }
+        for keys in [
+            None,
+            Some(CliError::Keychain("denied".into())),
+            Some(CliError::Auth("not answered".into()).because(Reason::CredentialUnreadable)),
+        ] {
+            let w = World::new(serde_json::json!({}));
+            w.run(add("work")).unwrap();
+            w.run(add("home")).unwrap();
+            let (work, home) = (w.entry("work"), w.entry("home"));
+            for entry in [&work, &home] {
+                w.vault.put(entry, &Secret::new("{}")).unwrap();
+            }
+            let vault = Vault::new(Refusing(keys), w.vault.dir());
+            let lock = || Ok(RefreshLock::at(w.root.join("lock/refresh.lock")));
+            let host = Host {
+                lock: &lock,
+                config: &w.config,
+                keychain: &w.keychain,
+                vault: &vault,
+                quiet: true,
+            };
+            let remove = ProfilesCommand::Remove {
+                name: "work".into(),
+                force: true,
+            };
+            run(&remove, &host, &CommonArgs::default()).unwrap();
+            assert_eq!(w.names(), ["home"]);
+            assert!(!w.vault.contains(&work).unwrap());
+            assert!(w.vault.contains(&home).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_rename_moves_nothing_and_a_remove_takes_its_own() {
         let w = World::new(serde_json::json!({}));
         w.run(add("work")).unwrap();
         w.run(add("home")).unwrap();
         assert_eq!(w.names(), ["home", "work"]);
-        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
-        w.vault.put("home/bundle", &Secret::new("{}")).unwrap();
+        let (work, home) = (w.entry("work"), w.entry("home"));
+        w.vault.put(&work, &Secret::new("{}")).unwrap();
+        w.vault.put(&home, &Secret::new("{}")).unwrap();
 
         w.run(ProfilesCommand::Rename {
             from: "work".into(),
@@ -227,8 +377,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(w.names(), ["home", "office"]);
-        assert!(w.vault.contains("office/bundle").unwrap());
-        assert!(!w.vault.contains("work/bundle").unwrap());
+        assert_eq!(w.entry("office"), work);
+        assert!(w.vault.contains(&work).unwrap());
 
         w.run(ProfilesCommand::Remove {
             name: "office".into(),
@@ -236,8 +386,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(w.names(), ["home"]);
-        assert!(!w.vault.contains("office/bundle").unwrap());
-        assert!(w.vault.contains("home/bundle").unwrap());
+        assert!(!w.vault.contains(&work).unwrap());
+        assert!(w.vault.contains(&home).unwrap());
         // Nothing reached the keychain item kept from before profiles.
         assert_eq!(w.keychain.reads() + w.keychain.writes(), 0);
     }
@@ -315,31 +465,6 @@ mod tests {
         assert!(w.names().is_empty());
         assert!(w.keychain.get(OLD).unwrap().is_none());
         assert!(w.cfg().legacy.is_empty());
-    }
-
-    /// A rename whose config write fails after the vault entries moved: the
-    /// profile keeps its old name, and running the same rename again finishes it.
-    #[cfg(unix)]
-    #[test]
-    fn a_rename_that_fails_after_moving_the_entries_completes_when_run_again() {
-        let w = World::new(serde_json::json!({}));
-        w.run(add("work")).unwrap();
-        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
-        let rename = || ProfilesCommand::Rename {
-            from: "work".into(),
-            to: "office".into(),
-        };
-        w.config_writable(false);
-        let failed = w.run(rename());
-        w.config_writable(true);
-        assert!(failed.is_err());
-        assert_eq!(w.names(), ["work"]);
-        assert!(w.vault.contains("office/bundle").unwrap());
-
-        w.run(rename()).unwrap();
-        assert_eq!(w.names(), ["office"]);
-        assert!(w.vault.contains("office/bundle").unwrap());
-        assert!(!w.vault.contains("work/bundle").unwrap());
     }
 
     /// Removing the adopted profile, with the config write failing after its
@@ -449,7 +574,8 @@ mod tests {
         w.run(add("work")).unwrap();
         set(&work, "username", "work@example.com");
         set(&home, "mailbox", "gro:home");
-        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
+        let work_entry = w.entry("work");
+        w.vault.put(&work_entry, &Secret::new("{}")).unwrap();
         let before = std::fs::read_to_string(file("config.json")).unwrap();
 
         // Back to 0.2, which reads the copy and writes only its own keys.
@@ -478,11 +604,11 @@ mod tests {
             cfg.settings(&work).unwrap().username.as_deref(),
             Some("work@example.com")
         );
-        let slot = |name| crate::session::slot(&cfg.profiles, name);
+        let slot = |name| crate::session::slot(&cfg.profiles, name).unwrap();
         assert_eq!(slot(&home), Slot::Keychain(OLD.into()));
         assert!(w.keychain.get(OLD).unwrap().is_some());
-        assert_eq!(slot(&work), Slot::Vault("work/bundle".into()));
-        assert!(w.vault.contains("work/bundle").unwrap());
+        assert_eq!(slot(&work), Slot::Vault(work_entry.clone().into()));
+        assert!(w.vault.contains(&work_entry).unwrap());
 
         // Later writes leave the copy at 0.2's newest file.
         set(&home, "policy", "KIN-3");
@@ -523,11 +649,14 @@ mod tests {
         let shown = || serde_json::to_string(&w.cfg()).unwrap();
         assert!(shown().contains("legacy_credential"));
         let read = w.cfg().settings(&home).unwrap();
-        config::forget_login(&w.config, &home, &read, || w.keychain.delete(OLD)).unwrap();
+        config::forget_login(&w.config, &w.stored("home"), &read, || {
+            w.keychain.delete(OLD)
+        })
+        .unwrap();
         assert!(!shown().contains("legacy_credential"));
 
-        config::store_login(&w.config, &home, Some(OLD), None).unwrap();
-        let Slot::Vault(entry) = crate::session::slot(&w.cfg().profiles, &home) else {
+        config::store_login(&w.config, &w.stored("home"), Some(OLD), None).unwrap();
+        let Slot::Vault(entry) = crate::session::slot(&w.cfg().profiles, &home).unwrap() else {
             panic!("a forgotten profile signs in to the vault");
         };
         w.vault.put(&entry, &Secret::new("{}")).unwrap();
@@ -559,16 +688,17 @@ mod tests {
         };
         w.run(add("work")).unwrap();
         w.run(add("home")).unwrap();
-        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
+        let work_entry = w.entry("work");
+        w.vault.put(&work_entry, &Secret::new("{}")).unwrap();
         for file in std::fs::read_dir(w.vault.dir()).unwrap().flatten() {
             if !file.file_name().to_string_lossy().starts_with('.') {
                 std::fs::write(file.path(), b"PKV1 damaged").unwrap();
             }
         }
-        w.vault.put("home/bundle", &Secret::new("{}")).unwrap();
+        w.vault.put(&w.entry("home"), &Secret::new("{}")).unwrap();
 
         remove("work");
-        assert!(!w.vault.contains("work/bundle").unwrap());
+        assert!(!w.vault.contains(&work_entry).unwrap());
         assert!(w.vault_keys.get(KEY_ACCOUNT).unwrap().is_some());
         remove("home");
         assert!(w.vault_keys.get(KEY_ACCOUNT).unwrap().is_none());

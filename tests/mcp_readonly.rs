@@ -28,7 +28,7 @@ const PROFILE: &str = "home";
 
 /// Where profile `home` keeps its bundle: the vault entry `home/bundle`.
 fn slot() -> Slot {
-    Slot::Vault(format!("{PROFILE}/bundle"))
+    Slot::Vault(format!("{PROFILE}/bundle").into())
 }
 
 /// A config with profile `home` holding `settings`.
@@ -697,4 +697,27 @@ fn another_logins_session_is_never_sent() {
     let tools = over(&stub, vault, &home(json!({"username": ACCOUNT})));
     fails_with(&call(&tools, "kin_policies", json!({})), "auth:");
     assert!(stub.seen().is_empty());
+}
+
+/// A server acts for the profile it was started for: under its new name after
+/// a rename, and never for another that got the name since.
+#[test]
+fn a_server_follows_its_profile_and_not_the_name() {
+    let (_, stub, vault) = signed_in(Arc::new(|_, t| fixtures(t)));
+    let path = config_file(&home(json!({"username": ACCOUNT})));
+    let tools = KinTools::new(LivePortal::new(
+        &stub.base,
+        vault,
+        ConfigStore::new("kin").with_override(Some(path.clone())),
+        Some(PROFILE.into()),
+    ));
+    let works = || !call(&tools, "kin_policies", json!({})).is_error();
+    assert!(works());
+    let write = |v: Value| std::fs::write(&path, v.to_string()).unwrap();
+    let ours = json!({"storage_name": "home", "username": ACCOUNT});
+    let other = json!({"storage_name": "home.0a1b2c3d4e5f6a7b", "username": "other@example.com"});
+    write(json!({"profiles": {"house": ours, "home": other}}));
+    assert!(works());
+    write(json!({"profiles": {"home": other}}));
+    assert!(!works());
 }

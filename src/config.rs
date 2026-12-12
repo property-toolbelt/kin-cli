@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::CliError;
@@ -209,16 +209,16 @@ fn keep_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
     }
 }
 
-/// `auth login --username|--channel`: store what was given for `name`, and
+/// `auth login --username|--channel`: store what was given for `profile`, and
 /// return the config as it now is. What is already in effect writes nothing,
 /// so an adopted profile's top-level settings stay where they are.
 pub fn store_login(
     store: &ConfigStore,
-    name: &ProfileName,
+    profile: &StoredProfile,
     username: Option<&str>,
     channel: Option<&str>,
 ) -> Result<Config, CliError> {
-    update(store, |cfg| {
+    change(store, profile, |cfg, name| {
         let now = cfg.settings(name)?;
         let differs = |given: Option<&str>, kept: &Option<String>| {
             given.is_some_and(|given| kept.as_deref() != Some(given))
@@ -238,13 +238,34 @@ pub fn store_login(
     })
 }
 
-/// Refuse when profile `name` is no longer as the command read it (`read`):
-/// another command changed its settings (a new sign-in, say), or renamed or
-/// removed it.
-pub fn check_unchanged(cfg: &Config, name: &ProfileName, read: &Settings) -> Result<(), CliError> {
-    if cfg.profiles.contains(name) && cfg.settings(name)? == *read {
-        return Ok(());
+/// [`update`] of the profile a command read as `profile`, under the name it has
+/// now: one that was removed is an error, also when another has its name.
+pub fn change<R>(
+    store: &ConfigStore,
+    profile: &StoredProfile,
+    change: impl FnOnce(&mut Config, &ProfileName) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    update(store, |cfg| {
+        let name = cfg.profiles.holder(profile)?;
+        change(cfg, &name)
+    })
+}
+
+/// The name `profile` has now. Refuses when it is no longer as the command
+/// read it (`read`): another command changed its settings (a new sign-in,
+/// say), or removed it. A rename changes neither.
+pub fn check_unchanged(
+    cfg: &Config,
+    profile: &StoredProfile,
+    read: &Settings,
+) -> Result<ProfileName, CliError> {
+    let now = cfg.profiles.holder(profile);
+    if let Ok(name) = &now {
+        if cfg.settings(name)? == *read {
+            return Ok(name.clone());
+        }
     }
+    let name = now.unwrap_or_else(|_| profile.name().clone());
     Err(CliError::Other(format!(
         "profile `{name}` changed while this command signed it out; the config is left as the \
          other change made it"
@@ -255,33 +276,34 @@ pub fn check_unchanged(cfg: &Config, name: &ProfileName, read: &Settings) -> Res
     )))
 }
 
-/// `auth logout --forget`: run `delete`, which removes `name`'s password and
+/// `auth logout --forget`: run `delete`, which removes `profile`'s password and
 /// session, then clear its settings, both only while they are what the command
 /// read ([`check_unchanged`]). The settings go last, so a run that fails after
 /// `delete` finds the same profile when run again, and finishes.
 pub fn forget_login<R>(
     store: &ConfigStore,
-    name: &ProfileName,
+    profile: &StoredProfile,
     read: &Settings,
     delete: impl FnOnce() -> Result<R, CliError>,
 ) -> Result<R, CliError> {
-    check_unchanged(&store.load()?, name, read)?;
+    check_unchanged(&store.load()?, profile, read)?;
     let deleted = delete()?;
-    forget_settings(store, name, read)?;
+    forget_settings(store, profile, read)?;
     Ok(deleted)
 }
 
-/// Make `name` an empty profile. The adopted one stops being that: its
+/// Make `profile` an empty one. It gets a new storage name, so a sign-in that
+/// was running stores nothing in it. The adopted one stops being that: its
 /// `legacy_credential` is the login's email and names the keychain item just
 /// deleted, so the next sign-in is kept in the vault like any other profile's.
 /// The copy from before profiles goes too: it holds the same login.
 fn forget_settings(
     store: &ConfigStore,
-    name: &ProfileName,
+    profile: &StoredProfile,
     read: &Settings,
 ) -> Result<(), CliError> {
     store.update(|cfg: &mut Config| {
-        check_unchanged(cfg, name, read)?;
+        let name = &check_unchanged(cfg, profile, read)?;
         if cfg.profiles.legacy_credential(name).is_some() {
             cfg.legacy = Settings::default();
             remove_pre_profiles_copy(store)?;
@@ -296,12 +318,13 @@ fn forget_settings(
 /// were its sign-in's (`item`, the keychain account), and the copy of them.
 pub fn forget_pre_profiles(
     store: &ConfigStore,
-    name: &ProfileName,
+    profile: &StoredProfile,
     item: &str,
 ) -> Result<(), CliError> {
     store.update(|cfg: &mut Config| {
         // Only while this profile still owns that sign-in.
-        if cfg.profiles.legacy_credential(name) == Some(item) {
+        let now = cfg.profiles.holder(profile).ok();
+        if now.and_then(|name| cfg.profiles.legacy_credential(&name)) == Some(item) {
             cfg.legacy = Settings::default();
             remove_pre_profiles_copy(store)?;
         }
@@ -557,6 +580,12 @@ mod tests {
         assert_eq!(of("work").mailbox.as_deref(), Some("gro:work"));
     }
 
+    /// The profile `n` as a command reads it at its start.
+    fn at(store: &ConfigStore, n: &str) -> StoredProfile {
+        let cfg: Config = store.load().unwrap();
+        cfg.profiles.stored(&name(n)).unwrap()
+    }
+
     #[test]
     fn a_login_stores_what_it_was_given_and_nothing_else() {
         let before = serde_json::json!({
@@ -565,19 +594,32 @@ mod tests {
         });
         let (store, dir) = on_disk(before);
         // In effect already, from the top level: nothing moves.
-        store_login(&store, &name("home"), Some("old@example.com"), None).unwrap();
+        store_login(&store, &at(&store, "home"), Some("old@example.com"), None).unwrap();
         assert!(!dir.join("config.json.pre-profiles").exists());
 
-        let cfg = store_login(&store, &name("home"), None, Some("text")).unwrap();
+        let cfg = store_login(&store, &at(&store, "home"), None, Some("text")).unwrap();
         let s = cfg.settings(&name("home")).unwrap();
         assert_eq!(s.username.as_deref(), Some("old@example.com"));
         assert_eq!(s.otp_channel.as_deref(), Some("text"));
 
-        // Removed since the command read it: refused, not written back.
-        let gone = store_login(&store, &name("work"), Some("pat@example.com"), None);
-        assert_eq!(gone.unwrap_err().exit_code(), 2);
+        // Renamed since the command read it, with its name given to another:
+        // stored in the same profile. Removed: refused, not written back.
+        update(&store, |cfg| Ok(cfg.profiles.add(name("work")))).unwrap();
+        let work = at(&store, "work");
+        update(&store, |cfg| {
+            cfg.profiles.rename(&name("work"), &name("office"))?;
+            Ok(cfg.profiles.add(name("work")))
+        })
+        .unwrap();
+        let cfg = store_login(&store, &work, Some("pat@example.com"), None).unwrap();
+        let office = cfg.settings(&name("office")).unwrap();
+        assert_eq!(office.username.as_deref(), Some("pat@example.com"));
+        assert!(cfg.settings(&name("work")).unwrap().is_empty());
+        update(&store, |cfg| Ok(cfg.profiles.remove(&name("office")))).unwrap();
+        let gone = store_login(&store, &work, Some("pat@example.com"), None);
+        assert!(gone.is_err());
         let cfg: Config = store.load().unwrap();
-        assert!(!cfg.profiles.contains(&name("work")));
+        assert!(cfg.settings(&name("work")).unwrap().is_empty());
     }
 
     #[test]
@@ -596,23 +638,33 @@ mod tests {
             cfg.update_settings(&name("work"), |s| s.set("policy", "KIN-1"))
         })
         .unwrap();
-        assert!(forget_settings(&store, &name("work"), &read).is_err());
+        assert!(forget_settings(&store, &at(&store, "work"), &read).is_err());
         assert_eq!(of("work").policy.as_deref(), Some("KIN-1"));
         // Run again, it reads the settings as they now are, and finishes.
-        forget_settings(&store, &name("work"), &of("work")).unwrap();
+        forget_settings(&store, &at(&store, "work"), &of("work")).unwrap();
         assert!(of("work").is_empty());
         assert!(!of("home").is_empty());
-        // Renamed meanwhile: refused, and the settings stay under the new name.
-        let read = of("home");
+        // Renamed meanwhile, and its name given to another: the same profile
+        // is forgotten.
+        let (home, read) = (at(&store, "home"), of("home"));
         store
-            .update(|cfg: &mut Config| cfg.profiles.rename(&name("home"), &name("house")))
+            .update(|cfg: &mut Config| {
+                cfg.profiles.rename(&name("home"), &name("house"))?;
+                cfg.profiles.add(name("home"));
+                cfg.update_settings(&name("home"), |s| s.set("policy", "KIN-9"))
+            })
             .unwrap();
-        let e = forget_settings(&store, &name("home"), &read).unwrap_err();
-        assert!(e.to_string().contains("`home` changed"), "{e}");
-        assert_eq!(of("house"), read);
+        forget_settings(&store, &home, &read).unwrap();
+        assert!(of("house").is_empty());
+        assert_eq!(of("home").policy.as_deref(), Some("KIN-9"));
         // A profile removed meanwhile is not reported as forgotten.
-        let gone = forget_settings(&store, &name("office"), &Settings::default());
-        assert_eq!(gone.unwrap_err().exit_code(), 1);
+        let home = at(&store, "home");
+        store
+            .update(|cfg: &mut Config| Ok(cfg.profiles.remove(&name("home"))))
+            .unwrap();
+        let gone = forget_settings(&store, &home, &Settings::default()).unwrap_err();
+        assert_eq!(gone.exit_code(), 1);
+        assert!(gone.to_string().contains("`home` changed"), "{gone}");
     }
 
     /// Forgetting or removing the adopted profile leaves its login in neither the
@@ -627,20 +679,20 @@ mod tests {
                 }));
                 let copy = dir.join("config.json.pre-profiles");
                 if moved_before {
-                    store_login(&store, &name("home"), None, Some("text")).unwrap();
+                    store_login(&store, &at(&store, "home"), None, Some("text")).unwrap();
                     assert!(copy.exists());
                 }
                 // Another profile's goodbye leaves the copy alone.
-                forget_settings(&store, &name("work"), &Settings::default()).unwrap();
-                forget_pre_profiles(&store, &name("work"), "old@example.com").unwrap();
+                forget_settings(&store, &at(&store, "work"), &Settings::default()).unwrap();
+                forget_pre_profiles(&store, &at(&store, "work"), "old@example.com").unwrap();
                 assert_eq!(copy.exists(), moved_before);
 
                 if remove {
-                    forget_pre_profiles(&store, &name("home"), "old@example.com").unwrap();
+                    forget_pre_profiles(&store, &at(&store, "home"), "old@example.com").unwrap();
                 } else {
                     let cfg: Config = store.load().unwrap();
                     let read = cfg.settings(&name("home")).unwrap();
-                    forget_settings(&store, &name("home"), &read).unwrap();
+                    forget_settings(&store, &at(&store, "home"), &read).unwrap();
                 }
                 assert!(!copy.exists());
                 let cfg: Config = store.load().unwrap();
@@ -679,7 +731,8 @@ mod tests {
             .with_override(Some(dir.join("config.json")))
             .with_lock_dir(lock);
         let home = name("home");
-        let slot = || crate::session::slot(&store.load::<Config>().unwrap().profiles, &home);
+        let slot =
+            || crate::session::slot(&store.load::<Config>().unwrap().profiles, &home).unwrap();
         let creds = MemVault::default();
         let sign_in = |account: &str| {
             bundle::update(&creds, &slot(), account, |b| {
@@ -693,8 +746,8 @@ mod tests {
 
         let forget = || {
             let read = store.load::<Config>().unwrap().settings(&home).unwrap();
-            let at = slot();
-            forget_login(&store, &home, &read, || creds.delete(&at))
+            let slot = slot();
+            forget_login(&store, &at(&store, "home"), &read, || creds.delete(&slot))
         };
         let writable = |mode| {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -709,12 +762,9 @@ mod tests {
         let file = std::fs::read_to_string(dir.join("config.json")).unwrap();
         assert!(!file.contains(OLD), "{file}");
 
-        store_login(&store, &home, Some(NEW), None).unwrap();
+        store_login(&store, &at(&store, "home"), Some(NEW), None).unwrap();
         sign_in(NEW);
-        assert!(creds
-            .load(&Slot::Vault("home/bundle".into()))
-            .unwrap()
-            .is_some());
+        assert!(creds.load(&slot()).unwrap().is_some());
         for email in [OLD, NEW] {
             assert!(creds.load(&Slot::Keychain(email.into())).unwrap().is_none());
         }

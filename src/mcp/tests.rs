@@ -540,7 +540,7 @@ fn session_cookie_name() -> &'static str {
 }
 
 fn slot(profile: &str) -> pk_cli_auth::profile::Slot {
-    pk_cli_auth::profile::Slot::Vault(format!("{profile}/bundle"))
+    pk_cli_auth::profile::Slot::Vault(format!("{profile}/bundle").into())
 }
 
 #[test]

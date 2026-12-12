@@ -36,7 +36,16 @@ kin profiles add home                               # one per Kin login
 kin profiles list
 kin profiles rename home house
 kin profiles remove house                           # with its password and session; asks first
+kin profiles leftovers                              # what is kept for no profile, after a lost config, say
 ```
+
+A rename moves nothing: a profile's sign-in is kept under a storage name it
+gets when it is added. A profile removed and added again starts signed out.
+With a config that was lost or made anew, add the profile again and sign in;
+`kin profiles leftovers --remove <STORAGE_NAME>` deletes the earlier sign-in
+for good. It asks first unless `--force`. The vault is one for every settings
+folder (`XDG_CONFIG_HOME`), so look first whether a profile in another one is
+kept there.
 
 Upgrading from 0.2: the sign-in you already have becomes a profile with one
 command, and its keychain item stays where it is, so nothing asks for keychain
@@ -82,6 +91,7 @@ kin --profile home auth login --code 123456                # finish a parked log
 | Command | Output |
 |---|---|
 | `profiles list\|add\|rename\|remove\|adopt` | `profile-list/v1` / `profile-change/v1`; needs no `--profile` |
+| `profiles leftovers [--remove STORAGE_NAME]` | `profile-leftovers/v1` / `profile-leftover-removed/v1`; needs no `--profile` |
 | `auth login` / `status [--verify]` / `logout [--forget]` / `set-credential` | `auth-status/v1` |
 | `policies list` | `policy-list/v1` |
 | `policies get [POLICY] [--term current\|previous\|YYYY-MM-DD]` | `policy/v1`: coverage limits, deductibles, flood endorsement and its premium, other features, discounts, lender |
