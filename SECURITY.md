@@ -2,10 +2,14 @@
 
 ## Secrets and personal data
 
-- **Credentials live only in the OS keychain** (service `piekstra.kin`, one
-  JSON item per login email holding the password, the session cookie jar and
-  any login parked for its code), or in 1Password, read through `op` at the
-  moment of use. Secrets enter via prompt, `--stdin`, `--from-env`, `--op`,
+- **Credentials live only in the OS keychain or under its key**, one JSON
+  bundle per profile holding the password, the session cookie jar and any
+  login parked for its code: the vault entry `<profile>/bundle` in
+  `~/.config/kin/vault/` (owner-only files, XChaCha20-Poly1305, the key in
+  the keychain item `vault-key` of service `piekstra.kin`), or, for the
+  profile that adopted the sign-in from before profiles, the keychain item
+  `piekstra.kin` / the login email it always used. Or in 1Password, read
+  through `op` at the moment of use. Secrets enter via prompt, `--stdin`, `--from-env`, `--op`,
   or `KIN_PASSWORD` — never a command-line argument, file, or log line.
   A one-time code may be passed as `--code` (it is spent on first use and
   useless without the parked session); `--code -` reads it from stdin.
@@ -40,8 +44,10 @@ reads someone else's records: a policy reaches a path only after the signed-in l
 own list named it, and a `policy` argument is matched against that list, so a policy
 number you did not get from Kin goes nowhere.
 
-It reads the login from `${XDG_CONFIG_HOME:-~/.config}/kin/config.json` and the session
-from the one keychain item on each call. That item also holds your password, so the
+It acts for one profile, named when it starts (`kin mcp --profile <NAME>`); a call on a
+server started without one is refused before anything is read. It reads that profile's
+login from `${XDG_CONFIG_HOME:-~/.config}/kin/config.json` and its session from its bundle
+on each call. The bundle also holds your password, so the
 password is in memory while the item is read; it is dropped unused. A tool never signs
 in, prompts, sends your password, reads your mailbox, asks for a one-time code, or creates
 or changes a keychain item, so a background server cannot spend your codes or lock your
@@ -49,13 +55,14 @@ account, however often it restarts. Kin rotates the session cookie on each respo
 server keeps the new copy in memory until the stored session changes, and never writes it
 to the keychain, since a write from a background server could block on a dialog. Only `kin`
 commands advance the stored session, and every new server starts from it, which on stdio
-means each launch or session of the client. So if it has gone stale, `kin auth login` is
-needed even though the session was in use. A missing or lapsed session is an error asking
-the user to run `kin auth login` in a terminal. A keychain error reaches the model only as
-"could not be read": its detail can name the login email and quote the item, so `kin auth
-status` shows that in the terminal. The Claude Desktop extension (`.mcpb`)
-takes no settings and so holds no credential of its own; on macOS its bundled binary needs
-the user's approval, once, to read the `piekstra.kin` keychain item.
+means each launch or session of the client. So if it has gone stale, `kin --profile <NAME>
+auth login` is needed even though the session was in use. A missing or lapsed session is
+an error asking the user to run `kin --profile <NAME> auth login` in a terminal. A keychain
+error reaches the model only as "could not be read": its detail can name the login email
+and quote the item, so `kin --profile <NAME> auth status` shows that in the terminal. The
+Claude Desktop extension (`.mcpb`) takes one setting, the profile's name, and so holds no
+credential of its own; on macOS its bundled binary needs the user's approval, once, to
+read the `piekstra.kin` keychain item it reads.
 
 The session goes to one host, `app.kin.com`, which is compiled in: no setting, variable or
 file can redirect it.
@@ -81,7 +88,8 @@ their way to Claude. A tool result gives a property address, coverage and amount
 detailed one gives names and a loan number, so treat the connector as you would anything
 that reads those. Cloudflare is your own account's, and we run no shared service.
 
-`kin auth logout --forget` removes the password, session, settings and `mcp --http` token.
+`kin --profile <NAME> auth logout --forget` removes that profile's password, session and
+settings, and the `mcp --http` token (one for every profile).
 It cannot reach a running `kin mcp --http`, which read its token at the start and keeps
 accepting it until it stops, or a token in `$KIN_MCP_TOKEN`: stop the server (`launchctl
 bootout` for its launchd agent), and unset the variable if it is set.

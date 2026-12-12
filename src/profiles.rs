@@ -1,0 +1,284 @@
+//! `kin profiles …`: what kin keeps under a profile's name, for
+//! `pk_cli_config::profile::command::run`.
+//!
+//! A profile signed in since profiles existed keeps its bundle in kin's vault
+//! as `<profile>/bundle`; `rename` and `remove` move or delete those entries
+//! (file writes, no new keychain item). The profile that adopted the sign-in
+//! from before profiles keeps reading the keychain item it always used
+//! (service `piekstra.kin`, account = the Kin login email): `rename` leaves it
+//! where it is, and `remove` deletes it and the top-level settings that went
+//! with it.
+
+use pk_cli_auth::vault::{KeyStore, ProfileMove, Vault};
+use pk_cli_config::profile::command::ProfileHost;
+use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_config::ConfigStore;
+use pk_cli_core::CliError;
+use pk_cli_secrets::QuietRead;
+
+use crate::config::{Config, Settings};
+use crate::session::BIN;
+
+/// The `profiles` command's view of kin.
+pub struct Host<'a> {
+    pub config: &'a ConfigStore,
+    /// The keychain service `piekstra.kin`, where the sign-in from before
+    /// profiles is kept.
+    pub keychain: &'a dyn KeyStore,
+    pub vault: &'a Vault,
+    pub quiet: bool,
+}
+
+impl Host<'_> {
+    /// Files the vault could not decrypt are left as they are; say so.
+    fn note(&self, moved: &ProfileMove) {
+        if moved.unreadable > 0 && !self.quiet {
+            eprintln!(
+                "{} file(s) in kin's vault do not decrypt and were left as they are; \
+                 they belong to no profile kin can name",
+                moved.unreadable
+            );
+        }
+    }
+}
+
+impl ProfileHost for Host<'_> {
+    fn bin(&self) -> &str {
+        BIN
+    }
+
+    fn load(&self) -> Result<Profiles, CliError> {
+        Ok(self.config.load::<Config>()?.profiles)
+    }
+
+    fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+        let mut cfg: Config = self.config.load()?;
+        cfg.profiles = profiles.clone();
+        self.config.save(&cfg)
+    }
+
+    fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
+        let cfg: Config = self.config.load()?;
+        if cfg.profiles.legacy_credential(from).is_some() {
+            // The adopted item stays where it is: the profile points at it,
+            // and renaming a keychain item would ask for a new Always Allow.
+            return Ok(());
+        }
+        let moved = self.vault.rename_profile(from.as_str(), to.as_str())?;
+        self.note(&moved);
+        Ok(())
+    }
+
+    fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
+        match legacy {
+            Some(account) => {
+                self.keychain.delete(account)?;
+                // The top-level settings were that sign-in's; no profile
+                // reads them once it is gone.
+                let mut cfg: Config = self.config.load()?;
+                if !cfg.legacy.is_empty() {
+                    cfg.legacy = Settings::default();
+                    self.config.save(&cfg)?;
+                }
+            }
+            None => {
+                let moved = self.vault.remove_profile(name.as_str())?;
+                self.note(&moved);
+            }
+        }
+        Ok(())
+    }
+
+    fn legacy_credential(&self) -> Result<Option<String>, CliError> {
+        // Before profiles the bundle's keychain account was the configured
+        // username. Look without raising a dialog; only a store that cannot
+        // say quietly is read, and the owner runs `adopt` at the keyboard.
+        let cfg: Config = self.config.load()?;
+        let Some(user) = cfg.legacy.username else {
+            return Ok(None);
+        };
+        let present = match self.keychain.get_quiet(&user)? {
+            QuietRead::Found(_) | QuietRead::NeedsPerson => true,
+            QuietRead::Absent | QuietRead::AbsentLocked => false,
+            // `Unsupported`, and any answer added later: read, which may ask.
+            _ => self.keychain.get(&user)?.is_some(),
+        };
+        Ok(present.then_some(user))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pk_cli_auth::vault::MemoryKeys;
+    use pk_cli_config::profile::command::{run, ProfilesCommand};
+    use pk_cli_core::CommonArgs;
+    use pk_cli_secrets::Secret;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const OLD: &str = "pat@example.com";
+
+    fn dir() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kin-profiles-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct World {
+        config: ConfigStore,
+        keychain: MemoryKeys,
+        vault: Vault,
+    }
+
+    impl World {
+        fn new(config: serde_json::Value) -> Self {
+            let root = dir();
+            let path = root.join("config.json");
+            std::fs::write(&path, config.to_string()).unwrap();
+            World {
+                config: ConfigStore::new(BIN).with_override(Some(path)),
+                keychain: MemoryKeys::new(),
+                vault: Vault::new(MemoryKeys::new(), root.join("vault")),
+            }
+        }
+
+        fn host(&self) -> Host<'_> {
+            Host {
+                config: &self.config,
+                keychain: &self.keychain,
+                vault: &self.vault,
+                quiet: true,
+            }
+        }
+
+        fn run(&self, cmd: ProfilesCommand) -> Result<(), CliError> {
+            let common = CommonArgs {
+                json: true,
+                quiet: true,
+                ..CommonArgs::default()
+            };
+            run(&cmd, &self.host(), &common)
+        }
+
+        fn cfg(&self) -> Config {
+            self.config.load().unwrap()
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.cfg().profiles.names().map(|n| n.to_string()).collect()
+        }
+    }
+
+    fn add(name: &str) -> ProfilesCommand {
+        ProfilesCommand::Add { name: name.into() }
+    }
+
+    #[test]
+    fn add_rename_and_remove_move_the_vault_entries() {
+        let w = World::new(serde_json::json!({}));
+        w.run(add("work")).unwrap();
+        w.run(add("home")).unwrap();
+        assert_eq!(w.names(), ["home", "work"]);
+        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
+        w.vault.put("home/bundle", &Secret::new("{}")).unwrap();
+
+        w.run(ProfilesCommand::Rename {
+            from: "work".into(),
+            to: "office".into(),
+        })
+        .unwrap();
+        assert_eq!(w.names(), ["home", "office"]);
+        assert!(w.vault.contains("office/bundle").unwrap());
+        assert!(!w.vault.contains("work/bundle").unwrap());
+
+        w.run(ProfilesCommand::Remove {
+            name: "office".into(),
+            force: true,
+        })
+        .unwrap();
+        assert_eq!(w.names(), ["home"]);
+        assert!(!w.vault.contains("office/bundle").unwrap());
+        assert!(w.vault.contains("home/bundle").unwrap());
+        // Nothing reached the keychain item kept from before profiles.
+        assert_eq!(w.keychain.reads() + w.keychain.writes(), 0);
+    }
+
+    #[test]
+    fn adopt_names_the_keychain_item_from_before_profiles() {
+        let w = World::new(serde_json::json!({"username": OLD, "mailbox": "gro:home"}));
+        w.keychain.set(OLD, &Secret::new("{}")).unwrap();
+        w.run(ProfilesCommand::Adopt {
+            name: "home".into(),
+        })
+        .unwrap();
+        let cfg = w.cfg();
+        let home = ProfileName::parse("home").unwrap();
+        assert_eq!(cfg.profiles.legacy_credential(&home), Some(OLD));
+        // The adopted profile reads the settings it had before profiles.
+        let s = cfg.settings(&home).unwrap();
+        assert_eq!(s.username.as_deref(), Some(OLD));
+        assert_eq!(s.mailbox.as_deref(), Some("gro:home"));
+        // Again: unchanged, not a second profile.
+        w.run(ProfilesCommand::Adopt {
+            name: "home".into(),
+        })
+        .unwrap();
+        assert_eq!(w.names(), ["home"]);
+    }
+
+    #[test]
+    fn adopt_with_no_earlier_sign_in_is_a_usage_error() {
+        // No username: nothing is looked up at all.
+        let w = World::new(serde_json::json!({}));
+        let e = w
+            .run(ProfilesCommand::Adopt {
+                name: "home".into(),
+            })
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(w.keychain.reads(), 0);
+        // A username with no item behind it: nothing to adopt either.
+        let w = World::new(serde_json::json!({"username": OLD}));
+        let e = w
+            .run(ProfilesCommand::Adopt {
+                name: "home".into(),
+            })
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(w.names().is_empty());
+    }
+
+    #[test]
+    fn the_adopted_item_stays_on_a_rename_and_goes_on_a_remove() {
+        let w = World::new(serde_json::json!({"username": OLD, "policy": "KIN-1"}));
+        w.keychain.set(OLD, &Secret::new("{}")).unwrap();
+        w.run(ProfilesCommand::Adopt {
+            name: "home".into(),
+        })
+        .unwrap();
+        w.run(ProfilesCommand::Rename {
+            from: "home".into(),
+            to: "house".into(),
+        })
+        .unwrap();
+        let house = ProfileName::parse("house").unwrap();
+        assert_eq!(w.cfg().profiles.legacy_credential(&house), Some(OLD));
+        assert!(w.keychain.get(OLD).unwrap().is_some());
+
+        w.run(ProfilesCommand::Remove {
+            name: "house".into(),
+            force: true,
+        })
+        .unwrap();
+        assert!(w.names().is_empty());
+        assert!(w.keychain.get(OLD).unwrap().is_none());
+        assert!(w.cfg().legacy.is_empty());
+    }
+}

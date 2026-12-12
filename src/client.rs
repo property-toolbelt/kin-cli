@@ -287,6 +287,8 @@ pub struct KinLogin {
     /// `email` or `text`.
     pub channel: String,
     pub verbose: bool,
+    /// The command a message names: `kin --profile <NAME>`.
+    pub command: String,
 }
 
 impl KinLogin {
@@ -310,7 +312,10 @@ impl OtpTransport for KinLogin {
 
     fn request_code(&self) -> Result<CodeSent, CliError> {
         let password = self.password.as_ref().ok_or_else(|| {
-            CliError::Auth(format!("no Kin password available; run `{BIN} auth login`"))
+            CliError::Auth(format!(
+                "no Kin password available; run `{} auth login`",
+                self.command
+            ))
         })?;
         let mut http = Http::new(Jar::new(), self.verbose)?;
 
@@ -397,7 +402,8 @@ impl OtpTransport for KinLogin {
     fn redeem(&self, in_flight: &str, code: &OtpCode) -> Result<Jar, CliError> {
         let parked: InFlight = serde_json::from_str(in_flight).map_err(|_| {
             CliError::Auth(format!(
-                "the parked login is unreadable; run `{BIN} auth login` again"
+                "the parked login is unreadable; run `{} auth login` again",
+                self.command
             ))
         })?;
         let mut http = Http::new(parked.jar, self.verbose)?;

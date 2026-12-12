@@ -4,15 +4,17 @@
 //! signs in again once — password from the configured sources, code from
 //! the mailbox when one is configured, else a prompt — and retries. Without
 //! a terminal or a mailbox that ends in exit 3 with the parked login waiting
-//! for `kin auth login --code`.
+//! for `kin --profile <NAME> auth login --code`.
 
 use pk_cli_auth::otp::{CodeShape, GroMailbox, MailQuery, OtpCode, OtpLogin};
+use pk_cli_auth::profile::Slot;
+use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_core::CliError;
 use pk_cli_secrets::{Secret, SecretResolver, SecretSpec};
 
-use crate::bundle::{self, ParkedView, PasswordView, Vault};
+use crate::bundle::{self, BundleStore, ParkedView, PasswordView};
 use crate::client::{path_of, Http, KinLogin, Page};
-use crate::config::{parse_mailbox, Config, MailboxSetting};
+use crate::config::{parse_mailbox, MailboxSetting, Settings};
 use crate::jar::Jar;
 use crate::parse::{self, Term};
 
@@ -27,15 +29,26 @@ pub const CODE_QUERY: &str = "from:help.kin.com subject:\"One-Time Password\"";
 
 /// What every command that talks to Kin needs.
 pub struct Ctx<'a> {
-    pub vault: &'a dyn Vault,
-    pub cfg: &'a Config,
+    pub store: &'a dyn BundleStore,
+    /// The profile's settings (`Config::settings`).
+    pub cfg: &'a Settings,
+    /// The Kin login email.
     pub account: String,
+    /// Where the profile's bundle is kept.
+    pub slot: Slot,
+    /// The profile, for the commands a message names.
+    pub profile: ProfileName,
     pub verbose: bool,
     pub quiet: bool,
     pub interactive: bool,
 }
 
 impl Ctx<'_> {
+    /// `kin --profile <NAME>`, the start of every command a message names.
+    pub fn command(&self) -> String {
+        format!("{BIN} --profile {}", self.profile)
+    }
+
     fn note(&self, msg: &str) {
         if !self.quiet {
             eprintln!("{msg}");
@@ -43,14 +56,24 @@ impl Ctx<'_> {
     }
 }
 
-/// The keychain account: `--username`, else the configured username.
-pub fn account(cfg: &Config, explicit: Option<&str>) -> Result<String, CliError> {
+/// Where profile `name`'s bundle is kept.
+pub fn slot(profiles: &Profiles, name: &ProfileName) -> Slot {
+    Slot::of(profiles, name, bundle::ENTRY)
+}
+
+/// The Kin login email: `--username`, else the profile's username.
+pub fn account(
+    cfg: &Settings,
+    profile: &ProfileName,
+    explicit: Option<&str>,
+) -> Result<String, CliError> {
     explicit
         .map(str::to_string)
         .or_else(|| cfg.username.clone())
         .ok_or_else(|| {
             CliError::Auth(format!(
-                "no Kin login configured — run `{BIN} auth login --username <EMAIL>`"
+                "profile `{profile}` has no Kin login configured — run \
+                 `{BIN} --profile {profile} auth login --username <EMAIL>`"
             ))
         })
 }
@@ -61,7 +84,10 @@ pub fn resolve_password(ctx: &Ctx) -> Result<Option<Secret>, CliError> {
     let spec = SecretSpec::new(&ctx.account)
         .env(PASSWORD_ENV)
         .op(ctx.cfg.op_ref.clone());
-    let view = PasswordView { vault: ctx.vault };
+    let view = PasswordView {
+        store: ctx.store,
+        slot: &ctx.slot,
+    };
     Ok(SecretResolver::new(&view)
         .order(ctx.cfg.secret_sources.clone().unwrap_or_default())
         .resolve(&spec)?
@@ -73,20 +99,16 @@ pub fn resolve_password(ctx: &Ctx) -> Result<Option<Secret>, CliError> {
         }))
 }
 
-/// The gro credential ref for a `gro:<profile>` mailbox setting.
-fn gro_ref(profile: &str) -> String {
-    format!("google-readonly/{profile}")
-}
-
-/// The configured mailbox, if any.
-fn mailbox(cfg: &Config) -> Result<Option<GroMailbox>, CliError> {
+/// The configured mailbox, if any: `gro:<profile>` reads that gro
+/// profile's Gmail. Plain `gro` is a usage error: gro has no default
+/// profile, so it names no mailbox.
+pub fn mailbox(cfg: &Settings) -> Result<Option<GroMailbox>, CliError> {
     let Some(setting) = cfg.mailbox.as_deref() else {
         return Ok(None);
     };
     match parse_mailbox(setting)? {
         MailboxSetting::None => Ok(None),
-        MailboxSetting::Gro(None) => Ok(Some(GroMailbox::new())),
-        MailboxSetting::Gro(Some(p)) => Ok(Some(GroMailbox::new().credential_ref(gro_ref(&p))?)),
+        MailboxSetting::Gro(p) => Ok(Some(GroMailbox::new().profile(p)?)),
     }
 }
 
@@ -99,13 +121,16 @@ pub fn login(ctx: &Ctx, password: Option<Secret>, code: Option<&OtpCode>) -> Res
         password,
         channel: channel.clone(),
         verbose: ctx.verbose,
+        command: ctx.command(),
     };
     let slot = ParkedView {
-        vault: ctx.vault,
-        account: &ctx.account,
+        store: ctx.store,
+        slot: &ctx.slot,
     };
     let gro = mailbox(ctx.cfg)?;
-    let mut flow = OtpLogin::new(BIN, &transport, &slot)
+    // Its messages name `<bin> auth login --code <CODE>`; this profile's.
+    let command = ctx.command();
+    let mut flow = OtpLogin::new(&command, &transport, &slot)
         .interactive(ctx.interactive)
         .quiet(ctx.quiet);
     if let (Some(gro), "email") = (&gro, channel.as_str()) {
@@ -207,8 +232,8 @@ pub struct Portal<'a> {
 impl<'a> Portal<'a> {
     pub fn open(ctx: &'a Ctx<'a>) -> Result<Self, CliError> {
         let jar = ctx
-            .vault
-            .load(&ctx.account)?
+            .store
+            .load(&ctx.slot)?
             .and_then(|b| b.jar)
             .unwrap_or_default();
         Ok(Portal {
@@ -227,7 +252,8 @@ impl<'a> Portal<'a> {
             page = self.http.get_following(path)?;
             if page.needs_login() {
                 return Err(CliError::Auth(format!(
-                    "Kin sent the new session back to sign-in — run `{BIN} auth login`"
+                    "Kin sent the new session back to sign-in — run `{} auth login`",
+                    self.ctx.command()
                 )));
             }
         }
@@ -248,7 +274,8 @@ impl<'a> Portal<'a> {
         }
         let password = resolve_password(self.ctx)?.ok_or_else(|| {
             CliError::Auth(format!(
-                "not signed in to Kin and no password is stored — run `{BIN} auth login`"
+                "not signed in to Kin and no password is stored — run `{} auth login`",
+                self.ctx.command()
             ))
         })?;
         self.http.jar = login(self.ctx, Some(password), None)?;
@@ -269,7 +296,7 @@ impl<'a> Portal<'a> {
     /// Write the (rotated) session back to the keychain bundle.
     pub fn save(&self) -> Result<(), CliError> {
         let jar = self.http.jar.clone();
-        bundle::update(self.ctx.vault, &self.ctx.account, |b| b.jar = Some(jar))
+        bundle::update(self.ctx.store, &self.ctx.slot, |b| b.jar = Some(jar))
     }
 
     pub fn jar(&self) -> &Jar {
@@ -292,7 +319,7 @@ impl<'a> Portal<'a> {
                 }
             }
         }
-        bundle::update(self.ctx.vault, &self.ctx.account, |b| b.jar = None)?;
+        bundle::update(self.ctx.store, &self.ctx.slot, |b| b.jar = None)?;
         Ok(remote)
     }
 }
@@ -302,22 +329,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_gro_profile_becomes_its_google_readonly_ref() {
-        assert_eq!(gro_ref("work"), "google-readonly/work");
-    }
-
-    #[test]
-    fn every_profile_the_config_accepts_is_a_ref_gro_accepts() {
+    fn every_profile_the_config_accepts_is_one_gro_accepts() {
         for setting in ["gro:work", "gro:a", "gro:my.profile_2", "gro:x-y"] {
-            let MailboxSetting::Gro(Some(p)) = parse_mailbox(setting).unwrap() else {
+            let MailboxSetting::Gro(p) = parse_mailbox(setting).unwrap() else {
                 panic!("{setting} names a profile");
             };
-            assert!(
-                GroMailbox::new().credential_ref(gro_ref(&p)).is_ok(),
-                "{setting}"
-            );
+            assert!(GroMailbox::new().profile(p).is_ok(), "{setting}");
         }
-        for bad in ["gro:", "gro:-x", "gro:a b"] {
+        for bad in ["gro", "gro:", "gro:-x", "gro:a b"] {
             assert!(
                 parse_mailbox(bad).is_err(),
                 "{bad} is refused at config time"
@@ -326,19 +345,31 @@ mod tests {
     }
 
     #[test]
-    fn no_mailbox_and_gro_active_profile_settings_resolve() {
-        let mut cfg = Config::default();
+    fn mailbox_settings_resolve_and_plain_gro_is_refused() {
+        let mut cfg = Settings::default();
         assert!(mailbox(&cfg).unwrap().is_none());
         cfg.mailbox = Some("none".into());
         assert!(mailbox(&cfg).unwrap().is_none());
-        cfg.mailbox = Some("gro".into());
-        assert!(mailbox(&cfg).unwrap().is_some());
         cfg.mailbox = Some("gro:work".into());
-        assert!(mailbox(&cfg).unwrap().is_some());
-        cfg.mailbox = Some("imap".into());
-        match mailbox(&cfg) {
-            Err(e) => assert_eq!(e.exit_code(), 2),
-            Ok(_) => panic!("an unknown mailbox kind is a usage error"),
+        let gro = mailbox(&cfg).unwrap().expect("a gro mailbox");
+        // A mailbox with no gro profile fails its preflight; this one has one.
+        pk_cli_auth::otp::Mailbox::preflight(&gro).unwrap();
+        for bad in ["gro", "imap"] {
+            cfg.mailbox = Some(bad.into());
+            match mailbox(&cfg) {
+                Err(e) => assert_eq!(e.exit_code(), 2, "{bad}"),
+                Ok(_) => panic!("`{bad}` is a usage error"),
+            }
         }
+    }
+
+    #[test]
+    fn a_profile_with_no_username_names_the_login_with_its_profile() {
+        let name = ProfileName::parse("work").unwrap();
+        let e = account(&Settings::default(), &name, None).unwrap_err();
+        assert_eq!(e.exit_code(), 3);
+        assert!(e
+            .to_string()
+            .contains("kin --profile work auth login --username"));
     }
 }

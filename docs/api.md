@@ -27,7 +27,10 @@ A signed-in page is recognized by its sign-out form
 
 From `notification@help.kin.com`, subject "Requested One-Time Password".
 Its snippet reads "Your requested one-time password is: NNNNNN", so the
-shared extractor finds the code without opening the message. Kin also texts
+shared extractor finds the code without opening the message. With the
+profile's `mailbox` set to `gro:<gro profile>`, `kin` searches for it with
+`gro --profile <gro profile> mail search`; plain `gro` names no account
+(gro has no default profile) and is refused. Kin also texts
 the same code to the phone on file when the email channel is chosen.
 
 ## Hooks the parsers key on
@@ -58,7 +61,8 @@ never from layout classes.
   sign-in also sets a fresh `_bright-policy_session`. Whether a stored
   session existed has to be decided before the first request.
 - **The session cookie is re-issued on every response.** `kin` writes the
-  jar back to the keychain after each command.
+  jar back to the profile's bundle (its vault entry, or the adopted keychain
+  item) after each command.
 - **Document links leave the portal.** `/rails/active_storage/blobs/redirect/…`
   answers 302 to a pre-signed URL on `kin-documents-production.s3.amazonaws.com`.
   The session cookie must go only to `app.kin.com`, and the S3 query string is
@@ -80,7 +84,8 @@ never from layout classes.
 ## What `kin mcp` reads
 
 The policies, details, documents and payments rows above, and nothing else: GETs alone,
-with the stored session, through `mcp::LivePortal`. A number or `?term=` value in a path
+with the session stored for the profile the server was started for (`kin mcp --profile
+<NAME>`), through `mcp::LivePortal`. A number or `?term=` value in a path
 comes from the portal's own page, never from a tool argument. It treats what the commands
 tolerate as an error, so a model is not told a wrong answer: no policy card, a card or row
 the parsers could not read, no document, a payments page without its

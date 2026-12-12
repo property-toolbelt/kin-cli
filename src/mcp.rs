@@ -6,7 +6,7 @@
 //!
 //! The server reads the stored session and nothing else. It never signs in: a login
 //! spends a one-time code, may read the mailbox, and repeated ones may lock the
-//! account, so a lapsed session is an auth error naming `kin auth login`. `Portal`
+//! account, so a lapsed session is an auth error naming `kin --profile <NAME> auth login`. `Portal`
 //! would sign in again, and it writes the keychain, so it is not used here. The one
 //! keychain item also holds the password; it is dropped unread. Kin rotates the
 //! session cookie, so the server keeps the newest jar in memory for as long as the
@@ -23,6 +23,11 @@
 //! upstream error here, never an empty list, and a row they could not read is never
 //! dropped in silence.
 //!
+//! The server acts for one profile (one Kin login), named when it starts:
+//! `kin mcp --profile <NAME>`. Listing the tools needs none; a tool call on a
+//! server started without one is a usage error naming the flag and the
+//! profiles that exist, before the keychain is read.
+//!
 //! A policy number becomes a path only after the portal's own list has named it, so
 //! no argument can reach another customer's policy or any other page; `pick_policy`
 //! in `main.rs` trusts a `KIN-` number and is not used here. Document links work
@@ -31,20 +36,21 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pk_cli_auth::profile::Slot;
+use pk_cli_config::profile::{self, ProfileName};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{resolve, CliError};
 use pk_cli_mcp::{
     parse_args, ListArgs, Page, PageRequest, Server, ToolDef, ToolError, ToolOutput, Toolset,
 };
 use pk_cli_scrape as scrape;
-use pk_cli_secrets::CredentialStore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bundle::Vault;
+use crate::bundle::{BundleStore, Store};
 use crate::client::{Http, BASE};
-use crate::config::Config;
+use crate::config::{Config, Settings};
 use crate::dto;
 use crate::jar::Jar;
 use crate::parse::{self, Deductible, Line, PolicyDetail, PolicySummary, Term};
@@ -52,14 +58,18 @@ use crate::session::{self, page_for_term, parse_term, signed_in_body, TermSel, B
 
 const PORTAL: &str = "/kin_portal";
 
-/// The tools `kin mcp` serves. Nothing here reads the config or the keychain: a
-/// client lists tools before anyone has signed in.
-pub fn tools() -> KinTools<LivePortal<CredentialStore>> {
-    KinTools::new(LivePortal::new(
+/// The tools `kin mcp` serves, for `profile` (`kin mcp --profile <NAME>`).
+/// Nothing here reads the config or the keychain: a client lists tools before
+/// anyone has signed in, and with no profile named.
+pub fn tools(profile: Option<String>) -> Result<KinTools<LivePortal<Store>>, CliError> {
+    let shown = profile.clone();
+    Ok(KinTools::new(LivePortal::new(
         BASE,
-        CredentialStore::for_binary(BIN),
+        Store::for_binary(BIN)?,
         ConfigStore::new(BIN),
+        profile,
     ))
+    .signing_in_as(shown.as_deref()))
 }
 
 /// The one way a tool reaches Kin: a signed-in page's HTML. It offers no way to send
@@ -68,6 +78,10 @@ pub trait Reads {
     fn page(&self, path: &str) -> Result<String, CliError>;
     /// The configured default policy, read on each call.
     fn default_policy(&self) -> Result<Option<String>, CliError>;
+    /// Whether the server can act for a login at all; checked before every call.
+    fn ready(&self) -> Result<(), ToolError> {
+        Ok(())
+    }
 }
 
 /// [`Reads`] over the portal, reading the config and the session on each call.
@@ -75,6 +89,8 @@ pub struct LivePortal<V> {
     base: String,
     vault: V,
     config: ConfigStore,
+    /// `--profile`, as given when the server started.
+    profile: Option<String>,
     rotated: Mutex<Rotated>,
 }
 
@@ -85,16 +101,16 @@ pub struct LivePortal<V> {
 struct Rotated(Option<Held>);
 
 struct Held {
-    account: String,
+    account: Slot,
     stored: Jar,
     newest: Jar,
 }
 
 impl Rotated {
     /// What to send, given what is stored now.
-    fn current(&self, account: &str, stored: &Jar) -> Jar {
+    fn current(&self, account: &Slot, stored: &Jar) -> Jar {
         match &self.0 {
-            Some(held) if held.account == account && held.stored == *stored => held.newest.clone(),
+            Some(held) if held.account == *account && held.stored == *stored => held.newest.clone(),
             _ => stored.clone(),
         }
     }
@@ -104,10 +120,10 @@ impl Rotated {
     ///
     /// An auth failure records nothing: Kin sets a fresh cookie even on the anonymous
     /// redirect to sign-in, and that must not replace a session that may still work.
-    fn record(&mut self, account: &str, stored: &Jar, sent: &Jar, newest: Jar) {
+    fn record(&mut self, account: &Slot, stored: &Jar, sent: &Jar, newest: Jar) {
         if self.current(account, stored) == *sent {
             self.0 = Some(Held {
-                account: account.to_string(),
+                account: account.clone(),
                 stored: stored.clone(),
                 newest,
             });
@@ -116,17 +132,56 @@ impl Rotated {
 }
 
 impl<V> LivePortal<V> {
-    pub fn new(base: &str, vault: V, config: ConfigStore) -> Self {
+    pub fn new(base: &str, vault: V, config: ConfigStore, profile: Option<String>) -> Self {
         Self {
             base: base.to_string(),
             vault,
             config,
+            profile,
             rotated: Mutex::default(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Rotated> {
         self.rotated.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The profile this server acts for, its settings, and where its session is
+    /// kept. Reads the config only: no keychain.
+    fn login(&self) -> Result<(ProfileName, Settings, Slot), CliError> {
+        let cfg = self.settings()?;
+        if let Err(e) = self.chosen(&cfg) {
+            return Err(CliError::Usage(e.message().to_string()));
+        }
+        let name = profile::require(self.profile.as_deref(), &cfg.profiles, BIN)?;
+        let settings = cfg.settings(&name)?;
+        let slot = session::slot(&cfg.profiles, &name);
+        Ok((name, settings, slot))
+    }
+
+    /// `--profile` names a configured profile. Otherwise no call can succeed until
+    /// the server is started again, and the error says so, naming the profiles.
+    fn chosen(&self, cfg: &Config) -> Result<ProfileName, ToolError> {
+        let names: Vec<String> = cfg.profiles.names().map(|n| n.to_string()).collect();
+        let names = if names.is_empty() {
+            "none yet".to_string()
+        } else {
+            names.join(", ")
+        };
+        let problem = match self.profile.as_deref() {
+            None => "was started without `--profile`".to_string(),
+            Some(given) => match profile::require(Some(given), &cfg.profiles, BIN) {
+                Ok(name) => return Ok(name),
+                Err(_) => format!("was started for profile `{given}`, which is not configured"),
+            },
+        };
+        Err(ToolError::usage(format!(
+            "this {BIN} MCP server {problem}, so it acts for no Kin login (profiles: {names})"
+        ))
+        .with_fix(format!(
+            "Ask the user to start the server again as `{BIN} mcp --profile <NAME>`; calling \
+             again will not help"
+        )))
     }
 
     fn settings(&self) -> Result<Config, CliError> {
@@ -141,27 +196,27 @@ impl<V> LivePortal<V> {
     }
 }
 
-impl<V: Vault> Reads for LivePortal<V> {
+impl<V: BundleStore> Reads for LivePortal<V> {
     fn page(&self, path: &str) -> Result<String, CliError> {
-        let cfg = self.settings()?;
-        let account = session::account(&cfg, None)?;
+        let (name, cfg, slot) = self.login()?;
+        session::account(&cfg, &name, None)?;
         // The keychain may wait on an approval dialog, and Kin on the network, so the
         // lock is held for neither.
         let stored = self
             .vault
-            .load(&account)
+            .load(&slot)
             // A decode error names the login email and may quote the item, which holds
             // the password. The user's terminal can show it.
             .map_err(|_| {
                 CliError::Other(format!(
                     "the stored {BIN} session could not be read: ask the user to run `{BIN} \
-                     auth status` in a terminal"
+                     --profile {name} auth status` in a terminal"
                 ))
             })?
             .and_then(|bundle| bundle.jar)
             .filter(Jar::has_session)
             .ok_or_else(|| CliError::Auth("no Kin session is stored".into()))?;
-        let send = self.lock().current(&account, &stored);
+        let send = self.lock().current(&slot, &stored);
 
         let mut http = Http::at(&self.base, send.clone(), false)?;
         let page = http.get_following(path)?;
@@ -169,12 +224,20 @@ impl<V: Vault> Reads for LivePortal<V> {
             return Err(CliError::Auth("the Kin session has lapsed".into()));
         }
         let body = signed_in_body(path, page)?;
-        self.lock().record(&account, &stored, &send, http.jar);
+        self.lock().record(&slot, &stored, &send, http.jar);
         Ok(body)
     }
 
     fn default_policy(&self) -> Result<Option<String>, CliError> {
-        Ok(self.settings()?.policy)
+        Ok(self.login()?.1.policy)
+    }
+
+    fn ready(&self) -> Result<(), ToolError> {
+        // A config that does not read is reported by the read itself.
+        match self.settings() {
+            Ok(cfg) => self.chosen(&cfg).map(|_| ()),
+            Err(_) => Ok(()),
+        }
     }
 }
 
@@ -503,12 +566,24 @@ impl<R: Reads> KinTools<R> {
                  coverage, file a claim or change anything at Kin. Signing in spends a one-time \
                  code, so ask for it only when a tool says it is needed. Amounts are US dollars, \
                  as decimal strings. Document results name documents and carry no contents or \
-                 links; the user saves one with `kin documents download <id> -o <path>`. \
+                 links; the user saves one with `kin --profile <NAME> documents download <id> -o <path>`. \
                  Each new server starts from the session last stored, so a lapsed session can \
                  show on the first call. kin_payments reports what Kin's payments page lists, which has shown no paging \
                  so far; if Kin cuts a long history short, nothing here would say so.",
             );
         Self { server, reads }
+    }
+
+    /// Name `profile`'s sign-in (`kin --profile <NAME> auth login`) in the
+    /// instructions and every auth error: the server acts for that login.
+    pub fn signing_in_as(mut self, profile: Option<&str>) -> Self {
+        let shown = profile
+            .and_then(|p| ProfileName::parse(p).ok())
+            .map_or_else(|| "<NAME>".to_string(), |p| p.to_string());
+        self.server = self
+            .server
+            .sign_in_command(format!("{BIN} --profile {shown} auth login"));
+        self
     }
 
     /// The login's policies. No customer has been seen with none, so an empty list is
@@ -699,6 +774,13 @@ fn payments_on(html: &str, detailed: bool) -> Result<Vec<PaymentItem>, ToolError
         .collect()
 }
 
+const TOOL_NAMES: [&str; 4] = [
+    "kin_policies",
+    "kin_policy",
+    "kin_documents",
+    "kin_payments",
+];
+
 impl<R: Reads> Toolset for KinTools<R> {
     fn server(&self) -> Server {
         self.server.clone()
@@ -750,6 +832,9 @@ impl<R: Reads> Toolset for KinTools<R> {
     }
 
     async fn call(&self, name: &str, args: Value) -> Result<ToolOutput, ToolError> {
+        if TOOL_NAMES.contains(&name) {
+            self.reads.ready()?;
+        }
         match name {
             "kin_policies" => self.policies(args),
             "kin_policy" => self.policy(args),

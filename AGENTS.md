@@ -3,7 +3,7 @@
 `kin` is a read-only CLI for the Kin Insurance customer portal
 (`app.kin.com`): policies, coverages and deductibles, documents, payments.
 It conforms to the piekstra-cli/1 spec and is built on the `pk-cli-*` crates
-from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.29.0**.
+from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.49.0**.
 
 ## Layout
 
@@ -14,11 +14,34 @@ from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.29.0**
 | `src/session.rs` | the shared one-time-code flow wired to Kin; `Portal`: a read that signs in again once when the session lapsed; and the read helpers `kin mcp` shares with it (`signed_in_body`, `TermSel`, `page_for_term`) |
 | `src/parse.rs` | total parsers over the server-rendered pages |
 | `src/dto.rs` | the JSON shapes and the `policies get` text view |
-| `src/bundle.rs` | the one keychain item and its two views (password source, parking slot) |
+| `src/bundle.rs` | a profile's one bundle (password, session, parked login), where its `Slot` keeps it, and its two views (password source, parking slot) |
 | `src/jar.rs` | the cookie jar that survives between runs |
-| `src/config.rs` | non-secret settings |
+| `src/config.rs` | non-secret settings, per profile (`Config::settings`) |
+| `src/profiles.rs` | `kin profiles …`: the `ProfileHost` that moves and removes what is kept under a profile's name |
 | `src/mcp.rs` | `kin mcp`: read-only tools over a read path that never signs in and never writes the keychain; its module doc says why |
 | `docs/api.md` | every request, hook and trap — read it before touching a parser |
+
+## Profiles
+
+Every command that touches a Kin login takes `--profile <NAME>`, and it is
+required: no default, no environment variable, a lone profile never picked
+(cli-common DESIGN.md §2.5). Run without it, such a command exits 2 listing
+the profiles, before the keychain or the network. `--help`, `--version`,
+`info`, `profiles …`, `completions`, `self-update`, `config path`,
+`config show` (without `--profile`: the whole file) and `mcp`'s tool list
+need none. `kin mcp --profile <NAME>` serves one login; a call on a server
+started without one is a usage error naming the flag and the profiles.
+
+- Settings live under `profiles.<name>` in the config. The top-level keys
+  are what kin kept before profiles; only the profile that adopted that
+  sign-in reads them, for a key its own settings leave unset, and the first
+  `config set`/`unset` on it moves them under it (`Config::update_settings`).
+- A profile's bundle is `Slot::of(&profiles, &name, "bundle")`: the vault
+  entry `<name>/bundle` (`~/.config/kin/vault/`, one keychain key for every
+  profile), or, for the adopted profile, the keychain item it always used.
+- `kin profiles adopt <NAME>` names the pre-profiles item (service
+  `piekstra.kin`, account = the top-level `username`), found with a quiet
+  keychain read; the item is never renamed, so its Always Allow carries over.
 
 ## The auth model
 
@@ -29,21 +52,27 @@ Login is password plus a one-time code (email or text). The flow is
   keychain bundle, then 1Password (`op_ref`), in `secret_sources` order.
   `auth login` stores the password it used in the bundle, so later
   re-logins need no 1Password approval.
-- With `mailbox` set (`gro` or `gro:<profile>`), the emailed code is read
-  through `gro` and the login finishes unattended. Without it, the code is
+- With `mailbox` set to `gro:<gro profile>`, the emailed code is read
+  through `gro --profile <gro profile>` and the login finishes unattended. Without it, the code is
   prompted for on a TTY; otherwise the login is parked and the command exits
   3 naming `kin auth login --code <CODE>`.
-- `gro:<profile>` becomes the gro credential ref `google-readonly/<profile>`
-  (`session::mailbox`).
+- Plain `gro` is a usage error, at `config set` and at login (before the
+  keychain): gro has no default profile, so it names no mailbox. The error
+  names `gro:<profile>` and `gro profiles list`. `session::mailbox` builds
+  `GroMailbox::new().profile(<gro profile>)`.
 - Every read replays the stored session. A redirect to sign-in triggers one
   re-login and one retry (`Portal::page`). `kin mcp` does not use `Portal`: a
   lapsed session is an auth error there (`mcp::LivePortal`).
 
-## One keychain item
+## One bundle per profile
 
-Service `piekstra.kin`, account = the login email, one JSON item holding the
-password, the session jar and any parked login (`Bundle`). One item because
-every item a freshly built binary reads is its own macOS prompt. Every
+One JSON value per profile holds the password, the session jar and any
+parked login (`Bundle`): the vault entry `<profile>/bundle` under the vault's
+one keychain key (`piekstra.kin`, account `vault-key`), or, for the profile
+that adopted the sign-in from before profiles, the keychain item it always
+used (service `piekstra.kin`, account = the login email). One value because
+every item a freshly built binary reads is its own macOS prompt; the vault
+keeps that to one item however many profiles there are. Every
 `make` target that produces a binary signs it with the stable
 `pk-cli-codesign` identity, so a rebuild keeps the "Always Allow" grant.
 
@@ -70,7 +99,8 @@ after `verify_download` sees a PDF. A parser that finds nothing is exit 5
 
 ## Tests are offline, always
 
-`cargo test` never touches the keychain or the network:
+`cargo test` never touches the keychain or the network (`tests/cli_surface.rs`
+also points `HOME`, where the vault lives, at its temp dir):
 
 - `tests/cli_surface.rs` runs the binary with `XDG_CONFIG_HOME` pointed at a
   per-test directory (unique by counter, not clock), so no test inherits a

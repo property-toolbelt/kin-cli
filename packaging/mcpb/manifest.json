@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "kin",
   "display_name": "Kin Insurance (kin)",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Read-only access to your own Kin Insurance policies: coverage, deductibles, documents and payments, through the open-source kin CLI.",
-  "long_description": "Ask Claude about your Kin Insurance policies: what is covered, the limits and deductibles, the premium, which documents exist, and what is due or was paid. Four read-only tools, kin_policies, kin_policy, kin_documents and kin_payments; nothing can pay a bill, change a policy or its coverage, file a claim or change anything at Kin. The extension asks for no password: first install the kin CLI and run `kin auth login` in a terminal. That stores a session in your OS keychain, and the bundled kin reads it from there. It never signs in by itself, since each sign-in spends a one-time code; when the session lapses, run `kin auth login` again. Plan on that: each launch of Claude starts from the session last stored, which only kin commands advance. On macOS the first call asks for keychain access; choose Always Allow. What the tools return (policy numbers, the property address, coverage, premiums, your lender's name, document names, payments) goes to Claude as part of your conversation, and detailed results add applicants' names and the loan number. Unofficial; not affiliated with Kin Insurance.",
+  "long_description": "Ask Claude about your Kin Insurance policies: what is covered, the limits and deductibles, the premium, which documents exist, and what is due or was paid. Four read-only tools, kin_policies, kin_policy, kin_documents and kin_payments; nothing can pay a bill, change a policy or its coverage, file a claim or change anything at Kin. The extension asks for no password, only the kin profile (one Kin login) to act for: first install the kin CLI and, in a terminal, run `kin profiles add <NAME>` and `kin --profile <NAME> auth login`. That stores a session in your OS keychain, and the bundled kin reads it from there. It never signs in by itself, since each sign-in spends a one-time code; when the session lapses, run `kin --profile <NAME> auth login` again. Plan on that: each launch of Claude starts from the session last stored, which only kin commands advance. On macOS the first call asks for keychain access; choose Always Allow. What the tools return (policy numbers, the property address, coverage, premiums, your lender's name, document names, payments) goes to Claude as part of your conversation, and detailed results add applicants' names and the loan number. Unofficial; not affiliated with Kin Insurance.",
   "author": {
     "name": "piekstra",
     "url": "https://github.com/piekstra"
@@ -30,22 +30,36 @@
     "mcp_config": {
       "command": "${__dirname}/server/kin",
       "args": [
-        "mcp"
+        "mcp",
+        "--profile",
+        "${user_config.profile}"
       ],
       "platform_overrides": {
         "win32": {
           "command": "${__dirname}/server/kin.exe",
           "args": [
-            "mcp"
+            "mcp",
+            "--profile",
+            "${user_config.profile}"
           ]
         },
         "linux": {
           "command": "${__dirname}/server/linux/kin",
           "args": [
-            "mcp"
+            "mcp",
+            "--profile",
+            "${user_config.profile}"
           ]
         }
       }
+    }
+  },
+  "user_config": {
+    "profile": {
+      "type": "string",
+      "title": "kin profile",
+      "description": "The kin profile (one Kin login) the tools act for: a name from `kin profiles list`.",
+      "required": true
     }
   },
   "tools": [

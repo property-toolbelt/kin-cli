@@ -12,9 +12,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kin::bundle::{Bundle, MemVault, Vault};
+use kin::bundle::{Bundle, BundleStore, MemVault};
 use kin::jar::{Jar, SESSION_COOKIE};
 use kin::mcp::{KinTools, LivePortal};
+use pk_cli_auth::profile::Slot;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_cli_mcp::conformance::{assert_fits, call};
@@ -22,6 +23,18 @@ use pk_cli_mcp::{CallToolResult, Toolset};
 use serde_json::{json, Value};
 
 const ACCOUNT: &str = "someone@example.com";
+/// The profile every server here is started for (`kin mcp --profile home`).
+const PROFILE: &str = "home";
+
+/// Where profile `home` keeps its bundle: the vault entry `home/bundle`.
+fn slot() -> Slot {
+    Slot::Vault(format!("{PROFILE}/bundle"))
+}
+
+/// A config with profile `home` holding `settings`.
+fn home(settings: Value) -> Value {
+    json!({"profiles": {PROFILE: settings}})
+}
 const PASSWORD: &str = "dummy-password-for-tests";
 const STORED: &str = "stored-session";
 
@@ -188,22 +201,22 @@ struct Vault_ {
     broken: Rc<Cell<Option<&'static str>>>,
 }
 
-impl Vault for Vault_ {
+impl BundleStore for Vault_ {
     fn service(&self) -> &str {
         self.inner.service()
     }
-    fn load(&self, account: &str) -> Result<Option<Bundle>, CliError> {
+    fn load(&self, account: &Slot) -> Result<Option<Bundle>, CliError> {
         self.loads.set(self.loads.get() + 1);
         if let Some(message) = self.broken.get() {
             return Err(CliError::Keychain(message.to_string()));
         }
         self.inner.load(account)
     }
-    fn save(&self, account: &str, bundle: &Bundle) -> Result<(), CliError> {
+    fn save(&self, account: &Slot, bundle: &Bundle) -> Result<(), CliError> {
         self.writes.set(self.writes.get() + 1);
         self.inner.save(account, bundle)
     }
-    fn delete(&self, account: &str) -> Result<bool, CliError> {
+    fn delete(&self, account: &Slot) -> Result<bool, CliError> {
         self.writes.set(self.writes.get() + 1);
         self.inner.delete(account)
     }
@@ -239,7 +252,7 @@ fn signed_in(answer: Answer) -> (KinTools<LivePortal<Vault_>>, Stub, Vault_) {
     vault
         .inner
         .save(
-            ACCOUNT,
+            &slot(),
             &Bundle {
                 password: Some(PASSWORD.into()),
                 jar: Some(jar_of(STORED)),
@@ -248,13 +261,29 @@ fn signed_in(answer: Answer) -> (KinTools<LivePortal<Vault_>>, Stub, Vault_) {
         )
         .unwrap();
     let stub = Stub::start(answer);
-    let tools = over(&stub, vault.clone(), &json!({"username": ACCOUNT}));
+    let tools = over(&stub, vault.clone(), &home(json!({"username": ACCOUNT})));
     (tools, stub, vault)
 }
 
 fn over(stub: &Stub, vault: Vault_, config: &Value) -> KinTools<LivePortal<Vault_>> {
+    over_as(stub, vault, config, Some(PROFILE))
+}
+
+/// A server started as `kin mcp [--profile <profile>]`.
+fn over_as(
+    stub: &Stub,
+    vault: Vault_,
+    config: &Value,
+    profile: Option<&str>,
+) -> KinTools<LivePortal<Vault_>> {
     let config = ConfigStore::new("kin").with_override(Some(config_file(config)));
-    KinTools::new(LivePortal::new(&stub.base, vault, config))
+    KinTools::new(LivePortal::new(
+        &stub.base,
+        vault,
+        config,
+        profile.map(str::to_string),
+    ))
+    .signing_in_as(profile)
 }
 
 fn every_tool_call() -> Vec<(&'static str, Value)> {
@@ -367,7 +396,7 @@ fn a_rotated_cookie_is_sent_next_and_the_keychain_is_not_written() {
         ]
     );
     assert_eq!(vault.writes.get(), 0);
-    let stored = vault.inner.load(ACCOUNT).unwrap().unwrap();
+    let stored = vault.inner.load(&slot()).unwrap().unwrap();
     assert_eq!(stored.jar.unwrap(), jar_of(STORED));
 }
 
@@ -385,7 +414,7 @@ fn a_new_sign_in_retires_the_rotated_cookie() {
     vault
         .inner
         .save(
-            ACCOUNT,
+            &slot(),
             &Bundle {
                 jar: Some(jar_of("signed-in-again")),
                 ..Bundle::default()
@@ -412,7 +441,7 @@ fn a_lapsed_session_is_an_auth_error_and_nothing_signs_in() {
     }));
     for _ in 0..2 {
         let text = fails_with(&call(&tools, "kin_policies", json!({})), "auth:");
-        assert!(text.contains("`kin auth login`"), "{text}");
+        assert!(text.contains("`kin --profile home auth login`"), "{text}");
     }
     let seen = stub.seen();
     assert_eq!(seen.len(), 2);
@@ -438,14 +467,14 @@ fn no_stored_session_is_an_auth_error_without_a_request() {
     vault
         .inner
         .save(
-            ACCOUNT,
+            &slot(),
             &Bundle {
                 password: Some(PASSWORD.into()),
                 ..Bundle::default()
             },
         )
         .unwrap();
-    let tools = over(&stub, vault, &json!({"username": ACCOUNT}));
+    let tools = over(&stub, vault, &home(json!({"username": ACCOUNT})));
     fails_with(&call(&tools, "kin_policies", json!({})), "auth:");
     assert!(stub.seen().is_empty());
 }
@@ -454,9 +483,9 @@ fn no_stored_session_is_an_auth_error_without_a_request() {
 fn no_configured_login_is_an_auth_error_before_the_keychain() {
     let stub = Stub::start(Arc::new(|_, target| fixtures(target)));
     let vault = Vault_::default();
-    let tools = over(&stub, vault.clone(), &json!({}));
+    let tools = over(&stub, vault.clone(), &home(json!({})));
     let text = fails_with(&call(&tools, "kin_policies", json!({})), "auth:");
-    assert!(text.contains("`kin auth login`"), "{text}");
+    assert!(text.contains("`kin --profile home auth login"), "{text}");
     assert_eq!(vault.loads.get(), 0);
     assert!(stub.seen().is_empty());
 }
@@ -471,7 +500,7 @@ fn a_keychain_error_says_nothing_of_the_item_or_the_account() {
     let result = call(&tools, "kin_policies", json!({}));
     assert!(result.is_error());
     let text = result.text();
-    assert!(text.contains("`kin auth status`"), "{text}");
+    assert!(text.contains("`kin --profile home auth status`"), "{text}");
     for held_back in ["someone", "example.com", "dummy-fragment", "bundle"] {
         assert!(!text.contains(held_back), "{held_back} in {text}");
     }
@@ -487,7 +516,7 @@ fn the_configured_policy_is_matched_against_the_list() {
     vault
         .inner
         .save(
-            ACCOUNT,
+            &slot(),
             &Bundle {
                 jar: Some(jar_of(STORED)),
                 ..Bundle::default()
@@ -497,7 +526,7 @@ fn the_configured_policy_is_matched_against_the_list() {
     let tools = over(
         &stub,
         vault,
-        &json!({"username": ACCOUNT, "policy": "KIN-DP-FL-000000009"}),
+        &home(json!({"username": ACCOUNT, "policy": "KIN-DP-FL-000000009"})),
     );
     fails_with(&call(&tools, "kin_policy", json!({})), "not_found:");
     assert_eq!(
@@ -565,4 +594,57 @@ fn a_changed_page_is_an_error_through_the_real_read_path() {
         }
     }));
     fails_with(&call(&tools, "kin_policies", json!({})), "upstream:");
+}
+
+/// A server started without `--profile` lists its tools, and every call is a usage
+/// error naming the flag and the profiles there are, before the keychain or Kin.
+#[test]
+fn a_server_without_a_profile_refuses_every_call_before_the_keychain() {
+    let stub = Stub::start(Arc::new(|_, target| fixtures(target)));
+    let vault = Vault_::default();
+    let config = json!({"profiles": {"home": {"username": ACCOUNT}, "work": {}}});
+    let tools = over_as(&stub, vault.clone(), &config, None);
+    assert!(!tools.tools().is_empty());
+    for (name, args) in every_tool_call() {
+        let text = fails_with(&call(&tools, name, args), "usage:");
+        assert!(text.contains("kin mcp --profile <NAME>"), "{text}");
+        assert!(text.contains("home, work"), "{text}");
+    }
+    assert_eq!(vault.loads.get(), 0);
+    assert!(stub.seen().is_empty());
+}
+
+/// A profile the config does not have is refused the same way.
+#[test]
+fn a_server_for_an_unknown_profile_refuses_every_call() {
+    let stub = Stub::start(Arc::new(|_, target| fixtures(target)));
+    let vault = Vault_::default();
+    let tools = over_as(&stub, vault.clone(), &home(json!({})), Some("work"));
+    fails_with(&call(&tools, "kin_policies", json!({})), "usage:");
+    assert_eq!(vault.loads.get(), 0);
+    assert!(stub.seen().is_empty());
+}
+
+/// The profile that adopted the sign-in from before profiles reads the keychain item
+/// it always used, under the login email, with the top-level username.
+#[test]
+fn the_adopted_profile_reads_the_item_from_before_profiles() {
+    let stub = Stub::start(Arc::new(|_, target| fixtures(target)));
+    let vault = Vault_::default();
+    vault
+        .inner
+        .save(
+            &Slot::Keychain(ACCOUNT.into()),
+            &Bundle {
+                jar: Some(jar_of(STORED)),
+                ..Bundle::default()
+            },
+        )
+        .unwrap();
+    let config = json!({
+        "username": ACCOUNT,
+        "profiles": {"home": {"legacy_credential": ACCOUNT}}
+    });
+    let tools = over(&stub, vault, &config);
+    assert!(!call(&tools, "kin_policies", json!({})).is_error());
 }

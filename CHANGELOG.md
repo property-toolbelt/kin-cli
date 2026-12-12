@@ -3,6 +3,44 @@
 All notable changes to `kin` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
+## 0.3.0 — unreleased
+
+Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
+
+- Profiles: each Kin login is a named profile, and `--profile <NAME>` is required on
+  `auth login|status|logout|set-credential`, `policies`, `documents`, `payments`,
+  `config set|unset` and every `kin mcp` tool call. There is no default profile, no
+  environment variable and no config value that picks one, and a lone profile is never
+  picked. Without the flag a command exits 2 listing the profiles (or naming
+  `kin profiles add <NAME>` when there are none), before the keychain or Kin is reached.
+  `--help`, `--version`, `info`, `profiles …`, `completions`, `self-update`,
+  `config path`, `config show` and `kin mcp --list-tools` need none.
+- `kin profiles list|add|rename|remove|adopt` (`profile-list/v1`, `profile-change/v1`).
+- Upgrading: run `kin profiles adopt <NAME>` once. The sign-in kept before profiles (the
+  keychain item `piekstra.kin` / your login email) becomes profile `<NAME>` and stays where
+  it is, so its Always Allow grant carries over and nothing asks again. It keeps reading the
+  top-level settings until you change one with `kin --profile <NAME> config set|unset`,
+  which moves them under the profile. Then pass `--profile <NAME>` everywhere `kin` is
+  called: scripts, launchd agents, `claude mcp add kin -- kin mcp --profile <NAME>`.
+- A profile added since keeps its password and session in kin's vault
+  (`~/.config/kin/vault/`, `<profile>/bundle`, one keychain key for every profile), so a
+  second login adds no keychain item.
+- Settings are per profile (`profiles.<name>` in the config). `config show --profile <NAME>`
+  shows one profile's; without `--profile` it shows the whole file.
+- `auth logout --forget` removes that profile's password, session and settings (no longer
+  the whole config) and the `mcp --http` token; `profiles remove` drops the name.
+- `mailbox` must name a gro profile: `gro:<gro profile>` (`gro profiles list`). Plain `gro`
+  is a usage error at `config set` and at login, since gro has no default profile; a config
+  that still has it gets that error from `auth login` before any password is read. The code
+  is read with `gro --profile <gro profile>`.
+- `kin mcp` serves the profile named by `kin mcp --profile <NAME>`. A server started
+  without one still lists its tools, and answers every call with a usage error naming the
+  flag and the profiles. The Claude Desktop extension asks for the profile's name and passes
+  it on.
+- Messages that name a command (`auth login --code`, sign in again) name it with the
+  profile: `kin --profile <NAME> auth login …`.
+- cli-common v0.49.0, up from v0.29.0.
+
 ## 0.2.1 — 2026-11-04
 
 - `auth logout --forget` says what the connector token's state leaves true, and claims a removal only when there was an item: a running `kin mcp --http` keeps the token it started with, and one on `$KIN_MCP_TOKEN` never had an item to remove.
