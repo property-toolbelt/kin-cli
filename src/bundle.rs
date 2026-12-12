@@ -25,9 +25,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::jar::Jar;
 
-/// The keychain item's contents.
+/// A profile's bundle.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Bundle {
+    /// The Kin login email the bundle belongs to. A profile's username can
+    /// change, and its slot does not, so a bundle is used only for the login
+    /// it names. A bundle written before profiles has none: it belongs to the
+    /// email its keychain item is named after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +45,7 @@ pub struct Bundle {
 impl std::fmt::Debug for Bundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Bundle")
+            .field("account", &self.account)
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("jar", &self.jar)
             .field("parked", &self.parked)
@@ -54,6 +61,27 @@ impl Bundle {
     pub fn has_session(&self) -> bool {
         self.jar.as_ref().is_some_and(Jar::has_session)
     }
+
+    /// Whether this bundle, kept in `slot`, is login `account`'s.
+    pub fn belongs_to(&self, slot: &Slot, account: &str) -> bool {
+        match (&self.account, slot) {
+            (Some(owner), _) => owner == account,
+            (None, Slot::Keychain(item)) => item == account,
+            (None, Slot::Vault(_)) => false,
+        }
+    }
+}
+
+/// Login `account`'s bundle in `slot`: `None` when there is none, or when the
+/// one there is another login's (the profile's username changed since).
+pub fn load(
+    store: &dyn BundleStore,
+    slot: &Slot,
+    account: &str,
+) -> Result<Option<Bundle>, CliError> {
+    Ok(store
+        .load(slot)?
+        .filter(|bundle| bundle.belongs_to(slot, account)))
 }
 
 /// The vault entry, under `<profile>/`, a profile's bundle is kept in.
@@ -136,24 +164,33 @@ impl BundleStore for MemVault {
     }
 }
 
-/// Read-modify-write of one profile's bundle.
+/// Read-modify-write of login `account`'s bundle in `slot`. Another login's
+/// bundle there is not read from: a change replaces it, and a change that
+/// leaves nothing (a sign-out) leaves it alone.
 pub fn update(
     store: &dyn BundleStore,
     slot: &Slot,
+    account: &str,
     change: impl FnOnce(&mut Bundle),
 ) -> Result<(), CliError> {
-    let mut bundle = store.load(slot)?.unwrap_or_default();
+    let stored = store.load(slot)?;
+    let ours = stored.as_ref().is_some_and(|b| b.belongs_to(slot, account));
+    let mut bundle = stored.filter(|_| ours).unwrap_or_default();
     change(&mut bundle);
     if bundle.is_empty() {
-        store.delete(slot)?;
+        if ours {
+            store.delete(slot)?;
+        }
         Ok(())
     } else {
+        bundle.account = Some(account.to_string());
         store.save(slot, &bundle)
     }
 }
 
 /// The bundle's password as the resolver's keychain source. The resolver
-/// asks by account (the login email); the profile's slot is what answers.
+/// asks by account (the login email); the profile's slot answers, and only
+/// with a bundle that is that login's.
 pub struct PasswordView<'a> {
     pub store: &'a dyn BundleStore,
     pub slot: &'a Slot,
@@ -163,10 +200,8 @@ impl KeychainRead for PasswordView<'_> {
     fn service(&self) -> &str {
         self.store.service()
     }
-    fn get(&self, _account: &str) -> Result<Option<Secret>, CliError> {
-        Ok(self
-            .store
-            .load(self.slot)?
+    fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
+        Ok(load(self.store, self.slot, account)?
             .and_then(|b| b.password)
             .map(Secret::new))
     }
@@ -176,17 +211,21 @@ impl KeychainRead for PasswordView<'_> {
 pub struct ParkedView<'a> {
     pub store: &'a dyn BundleStore,
     pub slot: &'a Slot,
+    /// The login email the parked login is for.
+    pub account: &'a str,
 }
 
 impl ParkingSlot for ParkedView<'_> {
     fn load(&self) -> Result<Option<ParkedLogin>, CliError> {
-        Ok(self.store.load(self.slot)?.and_then(|b| b.parked))
+        Ok(load(self.store, self.slot, self.account)?.and_then(|b| b.parked))
     }
     fn save(&self, parked: &ParkedLogin) -> Result<(), CliError> {
-        update(self.store, self.slot, |b| b.parked = Some(parked.clone()))
+        update(self.store, self.slot, self.account, |b| {
+            b.parked = Some(parked.clone())
+        })
     }
     fn clear(&self) -> Result<(), CliError> {
-        update(self.store, self.slot, |b| b.parked = None)
+        update(self.store, self.slot, self.account, |b| b.parked = None)
     }
 }
 
@@ -201,6 +240,7 @@ mod tests {
         let slot = ParkedView {
             store: &vault,
             slot: &at,
+            account: "pat@example.com",
         };
         pk_cli_auth::otp::check_slot_contract(&slot);
     }
@@ -208,21 +248,23 @@ mod tests {
     #[test]
     fn parking_keeps_the_password_and_session() {
         let vault = MemVault::default();
-        let acct = &Slot::Keychain("pat@example.com".into());
+        let at = &Slot::Keychain("pat@example.com".into());
+        let acct = "pat@example.com";
         let mut jar = Jar::new();
         jar.set_cookie("_bright-policy_session=dummy");
-        update(&vault, acct, |b| {
+        update(&vault, at, acct, |b| {
             b.password = Some("dummy-password".into());
             b.jar = Some(jar.clone());
         })
         .unwrap();
         let slot = ParkedView {
             store: &vault,
-            slot: acct,
+            slot: at,
+            account: acct,
         };
         slot.save(&ParkedLogin::new("in-flight", 100)).unwrap();
         slot.clear().unwrap();
-        let b = vault.load(acct).unwrap().unwrap();
+        let b = vault.load(at).unwrap().unwrap();
         assert_eq!(b.password.as_deref(), Some("dummy-password"));
         assert_eq!(b.jar, Some(jar));
         assert!(b.parked.is_none());
@@ -232,8 +274,11 @@ mod tests {
     fn an_emptied_bundle_removes_the_item() {
         let vault = MemVault::default();
         let a = Slot::Vault("a/bundle".into());
-        update(&vault, &a, |b| b.password = Some("x".into())).unwrap();
-        update(&vault, &a, |b| b.password = None).unwrap();
+        update(&vault, &a, "pat@example.com", |b| {
+            b.password = Some("x".into())
+        })
+        .unwrap();
+        update(&vault, &a, "pat@example.com", |b| b.password = None).unwrap();
         assert!(vault.load(&a).unwrap().is_none());
     }
 
@@ -242,17 +287,68 @@ mod tests {
         let vault = MemVault::default();
         let a = Slot::Vault("a/bundle".into());
         let b = Slot::Vault("b/bundle".into());
-        update(&vault, &a, |b| b.password = Some("dummy-password".into())).unwrap();
+        update(&vault, &a, "pat@example.com", |b| {
+            b.password = Some("dummy-password".into())
+        })
+        .unwrap();
         let view = PasswordView {
             store: &vault,
             slot: &a,
         };
-        assert_eq!(view.get("any").unwrap().unwrap().expose(), "dummy-password");
+        assert_eq!(
+            view.get("pat@example.com").unwrap().unwrap().expose(),
+            "dummy-password"
+        );
+        // Another login's password is never handed out.
+        assert!(view.get("other@example.com").unwrap().is_none());
         let other = PasswordView {
             store: &vault,
             slot: &b,
         };
-        assert!(other.get("any").unwrap().is_none());
+        assert!(other.get("pat@example.com").unwrap().is_none());
+    }
+
+    /// A profile whose username changed: the old login's bundle is neither read
+    /// for the new one nor removed by its sign-out, and its first write replaces it.
+    #[test]
+    fn a_bundle_serves_only_the_login_it_belongs_to() {
+        let vault = MemVault::default();
+        let at = Slot::Vault("work/bundle".into());
+        let mut jar = Jar::new();
+        jar.set_cookie("_bright-policy_session=dummy");
+        update(&vault, &at, "old@example.com", |b| {
+            b.password = Some("old-password".into());
+            b.jar = Some(jar.clone());
+        })
+        .unwrap();
+        assert!(load(&vault, &at, "new@example.com").unwrap().is_none());
+        update(&vault, &at, "new@example.com", |b| b.jar = None).unwrap();
+        assert!(load(&vault, &at, "old@example.com").unwrap().is_some());
+        update(&vault, &at, "new@example.com", |b| {
+            b.password = Some("new-password".into())
+        })
+        .unwrap();
+        let b = load(&vault, &at, "new@example.com").unwrap().unwrap();
+        assert_eq!(b.password.as_deref(), Some("new-password"));
+        assert!(
+            b.jar.is_none(),
+            "the old login's session is not carried over"
+        );
+        assert!(load(&vault, &at, "old@example.com").unwrap().is_none());
+    }
+
+    /// A bundle from before profiles names no login: it is the login its keychain
+    /// item is named after, and no other.
+    #[test]
+    fn a_pre_profiles_bundle_belongs_to_its_items_email() {
+        let b = Bundle {
+            password: Some("x".into()),
+            ..Bundle::default()
+        };
+        let item = Slot::Keychain("old@example.com".into());
+        assert!(b.belongs_to(&item, "old@example.com"));
+        assert!(!b.belongs_to(&item, "new@example.com"));
+        assert!(!b.belongs_to(&Slot::Vault("work/bundle".into()), "old@example.com"));
     }
 
     #[test]

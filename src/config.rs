@@ -7,6 +7,7 @@
 //! reads them, for any key its own settings leave unset.
 
 use pk_cli_config::profile::{ProfileName, Profiles};
+use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_cli_secrets::{OpRef, SourceOrder};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,33 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// The copy of the config kept before the first write that drops its
+/// top-level (pre-profiles) settings: `config.json.pre-profiles`.
+pub const PRE_PROFILES_SUFFIX: &str = "pre-profiles";
+
+/// Save `cfg`. When this write drops the top-level settings kin kept before
+/// profiles (they move under the adopted profile, or go with it), the file as
+/// it was is copied to `config.json.pre-profiles` first, once: kin 0.2 reads
+/// only those keys, so the copy is how to go back to it.
+pub fn save(store: &ConfigStore, cfg: &Config) -> Result<(), CliError> {
+    let path = store.path()?;
+    if cfg.legacy.is_empty() && path.exists() {
+        let on_disk: Config = store.load()?;
+        if !on_disk.legacy.is_empty() {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".{PRE_PROFILES_SUFFIX}"));
+            let copy = std::path::PathBuf::from(name);
+            if !copy.exists() {
+                // `copy` keeps the file's owner-only mode.
+                std::fs::copy(&path, &copy).map_err(|e| {
+                    CliError::Other(format!("keeping a copy at {}: {e}", copy.display()))
+                })?;
+            }
+        }
+    }
+    store.save(cfg)
 }
 
 pub fn validate_channel(v: &str) -> Result<String, CliError> {
@@ -279,6 +307,42 @@ mod tests {
             cfg.profiles.legacy_credential(&name("home")),
             Some("old@example.com")
         );
+    }
+
+    #[test]
+    fn the_first_write_that_drops_the_top_level_keeps_a_copy() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kin-config-copy-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let before = serde_json::json!({
+            "username": "old@example.com",
+            "profiles": {"home": {"legacy_credential": "old@example.com"}}
+        });
+        std::fs::write(&path, before.to_string()).unwrap();
+        let store = ConfigStore::new("kin").with_override(Some(path.clone()));
+        let copy = dir.join("config.json.pre-profiles");
+
+        // A write that keeps the top level makes no copy.
+        let cfg: Config = store.load().unwrap();
+        save(&store, &cfg).unwrap();
+        assert!(!copy.exists());
+
+        let mut cfg: Config = store.load().unwrap();
+        cfg.update_settings(&name("home"), |s| s.set("policy", "KIN-1"))
+            .unwrap();
+        save(&store, &cfg).unwrap();
+        let kept: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+        assert_eq!(kept["username"], "old@example.com");
+        let now: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(now.get("username").is_none());
+        assert_eq!(now["profiles"]["home"]["username"], "old@example.com");
     }
 
     #[test]

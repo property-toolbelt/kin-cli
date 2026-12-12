@@ -78,7 +78,7 @@ impl ProfileHost for Host<'_> {
                 let mut cfg: Config = self.config.load()?;
                 if !cfg.legacy.is_empty() {
                     cfg.legacy = Settings::default();
-                    self.config.save(&cfg)?;
+                    crate::config::save(self.config, &cfg)?;
                 }
             }
             None => {

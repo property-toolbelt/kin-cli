@@ -254,6 +254,7 @@ fn signed_in(answer: Answer) -> (KinTools<LivePortal<Vault_>>, Stub, Vault_) {
         .save(
             &slot(),
             &Bundle {
+                account: Some(ACCOUNT.into()),
                 password: Some(PASSWORD.into()),
                 jar: Some(jar_of(STORED)),
                 parked: None,
@@ -416,6 +417,7 @@ fn a_new_sign_in_retires_the_rotated_cookie() {
         .save(
             &slot(),
             &Bundle {
+                account: Some(ACCOUNT.into()),
                 jar: Some(jar_of("signed-in-again")),
                 ..Bundle::default()
             },
@@ -469,6 +471,7 @@ fn no_stored_session_is_an_auth_error_without_a_request() {
         .save(
             &slot(),
             &Bundle {
+                account: Some(ACCOUNT.into()),
                 password: Some(PASSWORD.into()),
                 ..Bundle::default()
             },
@@ -518,6 +521,7 @@ fn the_configured_policy_is_matched_against_the_list() {
         .save(
             &slot(),
             &Bundle {
+                account: Some(ACCOUNT.into()),
                 jar: Some(jar_of(STORED)),
                 ..Bundle::default()
             },
@@ -635,6 +639,7 @@ fn the_adopted_profile_reads_the_item_from_before_profiles() {
         .inner
         .save(
             &Slot::Keychain(ACCOUNT.into()),
+            // Written before profiles: it names no login.
             &Bundle {
                 jar: Some(jar_of(STORED)),
                 ..Bundle::default()
@@ -647,4 +652,26 @@ fn the_adopted_profile_reads_the_item_from_before_profiles() {
     });
     let tools = over(&stub, vault, &config);
     assert!(!call(&tools, "kin_policies", json!({})).is_error());
+}
+
+/// The profile's username changed since its session was stored: that session is
+/// another login's, so it is not sent.
+#[test]
+fn another_logins_session_is_never_sent() {
+    let stub = Stub::start(Arc::new(|_, target| fixtures(target)));
+    let vault = Vault_::default();
+    vault
+        .inner
+        .save(
+            &slot(),
+            &Bundle {
+                account: Some("previous@example.com".into()),
+                jar: Some(jar_of(STORED)),
+                ..Bundle::default()
+            },
+        )
+        .unwrap();
+    let tools = over(&stub, vault, &home(json!({"username": ACCOUNT})));
+    fails_with(&call(&tools, "kin_policies", json!({})), "auth:");
+    assert!(stub.seen().is_empty());
 }

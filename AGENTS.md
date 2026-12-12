@@ -39,6 +39,14 @@ started without one is a usage error naming the flag and the profiles.
 - A profile's bundle is `Slot::of(&profiles, &name, "bundle")`: the vault
   entry `<name>/bundle` (`~/.config/kin/vault/`, one keychain key for every
   profile), or, for the adopted profile, the keychain item it always used.
+- A bundle names the login email it belongs to (`Bundle::account`; one
+  from before profiles belongs to the email its keychain item is named
+  after). A profile whose username changed never reads, sends or removes the
+  old login's bundle (`bundle::load`, `bundle::update`); its first write
+  replaces it.
+- The first write that drops the top-level settings copies the file to
+  `config.json.pre-profiles` (`config::save`), the way back to 0.2, which
+  reads only those keys.
 - `kin profiles adopt <NAME>` names the pre-profiles item (service
   `piekstra.kin`, account = the top-level `username`), found with a quiet
   keychain read; the item is never renamed, so its Always Allow carries over.
@@ -55,7 +63,7 @@ Login is password plus a one-time code (email or text). The flow is
 - With `mailbox` set to `gro:<gro profile>`, the emailed code is read
   through `gro --profile <gro profile>` and the login finishes unattended. Without it, the code is
   prompted for on a TTY; otherwise the login is parked and the command exits
-  3 naming `kin auth login --code <CODE>`.
+  3 naming `kin --profile <NAME> auth login --code <CODE>`.
 - Plain `gro` is a usage error, at `config set` and at login (before the
   keychain): gro has no default profile, so it names no mailbox. The error
   names `gro:<profile>` and `gro profiles list`. `session::mailbox` builds

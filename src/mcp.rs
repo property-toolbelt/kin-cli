@@ -199,7 +199,7 @@ impl<V> LivePortal<V> {
 impl<V: BundleStore> Reads for LivePortal<V> {
     fn page(&self, path: &str) -> Result<String, CliError> {
         let (name, cfg, slot) = self.login()?;
-        session::account(&cfg, &name, None)?;
+        let account = session::account(&cfg, &name, None)?;
         // The keychain may wait on an approval dialog, and Kin on the network, so the
         // lock is held for neither.
         let stored = self
@@ -213,6 +213,8 @@ impl<V: BundleStore> Reads for LivePortal<V> {
                      --profile {name} auth status` in a terminal"
                 ))
             })?
+            // Another login's bundle (the profile's username changed) is no session.
+            .filter(|bundle| bundle.belongs_to(&slot, &account))
             .and_then(|bundle| bundle.jar)
             .filter(Jar::has_session)
             .ok_or_else(|| CliError::Auth("no Kin session is stored".into()))?;

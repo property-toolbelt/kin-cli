@@ -25,8 +25,20 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 - A profile added since keeps its password and session in kin's vault
   (`~/.config/kin/vault/`, `<profile>/bundle`, one keychain key for every profile), so a
   second login adds no keychain item.
-- Settings are per profile (`profiles.<name>` in the config). `config show --profile <NAME>`
-  shows one profile's; without `--profile` it shows the whole file.
+- Settings are per profile (`profiles.<name>` in the config). `config show` now carries a
+  schema: with `--profile <NAME>` it is `profile-settings/v1` (`profile`, and that profile's
+  `settings`); without, `config-file/v1` (the whole file). Its `--json` was untagged and
+  flat before, so a script reading `.username` reads `.settings.username` with `--profile`.
+- A 0.3.0 config is not one 0.2.x can use: 0.2.x reads only the top-level settings, and
+  0.3.0 moves the adopted profile's under it on the first change (`config set|unset`, or
+  `auth login --username|--channel`). That write first copies the file as it was to
+  `config.json.pre-profiles` beside it. To go back to 0.2.x, restore that copy; 0.2.x
+  ignores the `profiles` table, so the vault-kept bundles of profiles added since are
+  not reachable from it.
+- A password and session belong to the login email they were stored for. Changing a
+  profile's `username` (`auth login --username`, `config set username`) no longer sends
+  the old login's password or replays its session: the next sign-in asks for the new
+  login's password and replaces the old bundle.
 - `auth logout --forget` removes that profile's password, session and settings (no longer
   the whole config) and the `mcp --http` token; `profiles remove` drops the name.
 - `mailbox` must name a gro profile: `gro:<gro profile>` (`gro profiles list`). Plain `gro`

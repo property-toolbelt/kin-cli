@@ -375,14 +375,17 @@ fn config_round_trips_through_a_temp_dir() {
         .success();
     let out = work(&["--json", "config", "show"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["username"], "pat@example.com");
-    assert_eq!(v["mailbox"], "gro:work");
+    assert_eq!(v["schema"], "profile-settings/v1");
+    assert_eq!(v["profile"], "work");
+    assert_eq!(v["settings"]["username"], "pat@example.com");
+    assert_eq!(v["settings"]["mailbox"], "gro:work");
     // The setting is the profile's: the file keeps it under its name.
     let out = kin(&home)
         .args(["--json", "config", "show"])
         .output()
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema"], "config-file/v1");
     assert_eq!(v["profiles"]["work"]["mailbox"], "gro:work");
     assert!(v.get("mailbox").is_none());
     assert_eq!(v["profiles"]["home"], serde_json::json!({}));

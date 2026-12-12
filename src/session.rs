@@ -126,6 +126,7 @@ pub fn login(ctx: &Ctx, password: Option<Secret>, code: Option<&OtpCode>) -> Res
     let slot = ParkedView {
         store: ctx.store,
         slot: &ctx.slot,
+        account: &ctx.account,
     };
     let gro = mailbox(ctx.cfg)?;
     // Its messages name `<bin> auth login --code <CODE>`; this profile's.
@@ -231,9 +232,7 @@ pub struct Portal<'a> {
 
 impl<'a> Portal<'a> {
     pub fn open(ctx: &'a Ctx<'a>) -> Result<Self, CliError> {
-        let jar = ctx
-            .store
-            .load(&ctx.slot)?
+        let jar = bundle::load(ctx.store, &ctx.slot, &ctx.account)?
             .and_then(|b| b.jar)
             .unwrap_or_default();
         Ok(Portal {
@@ -296,7 +295,9 @@ impl<'a> Portal<'a> {
     /// Write the (rotated) session back to the keychain bundle.
     pub fn save(&self) -> Result<(), CliError> {
         let jar = self.http.jar.clone();
-        bundle::update(self.ctx.store, &self.ctx.slot, |b| b.jar = Some(jar))
+        bundle::update(self.ctx.store, &self.ctx.slot, &self.ctx.account, |b| {
+            b.jar = Some(jar)
+        })
     }
 
     pub fn jar(&self) -> &Jar {
@@ -319,7 +320,9 @@ impl<'a> Portal<'a> {
                 }
             }
         }
-        bundle::update(self.ctx.store, &self.ctx.slot, |b| b.jar = None)?;
+        bundle::update(self.ctx.store, &self.ctx.slot, &self.ctx.account, |b| {
+            b.jar = None
+        })?;
         Ok(remote)
     }
 }

@@ -88,7 +88,7 @@ kin --profile home auth login --code 123456                # finish a parked log
 | `documents list [--policy P] [--term T]` | `document-list/v1` (documents/v1 profile) |
 | `documents download <ID> [-o PATH\|-]` / `--all -o DIR` | `document-download/v1` / `document-download-batch/v1` |
 | `payments list [--past\|--all] [--policy P]` | `payment-list/v1` |
-| `config path\|show\|set\|unset` | the profile's settings: `username`, `policy`, `otp_channel`, `mailbox`, `op_ref`, `secret_sources`; `path` and `show` (the whole file) need no `--profile` |
+| `config path\|show\|set\|unset` | the profile's settings: `username`, `policy`, `otp_channel`, `mailbox`, `op_ref`, `secret_sources`. `show --profile N` is `profile-settings/v1`; `path` and `show` without it (`config-file/v1`, the whole file) need no `--profile` |
 | `mcp [--list-tools] [--new-token \| --http --port N]` | serves the read-only tools to Claude ([below](#use-with-claude)) |
 | `info`, `completions <shell>`, `self-update` | the standard family commands |
 

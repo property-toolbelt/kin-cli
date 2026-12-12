@@ -337,7 +337,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     }
                     Ok(())
                 })?;
-                store.save(&p.cfg)?;
+                config::save(store, &p.cfg)?;
                 p.settings = p.cfg.settings(&name)?;
             }
             let creds = Store::for_binary(BIN)?;
@@ -348,7 +348,9 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 return finish_login(cli, &c, jar);
             }
 
-            let stored = creds.load(&c.slot)?.and_then(|b| b.password);
+            // Only this login's: a profile whose username changed does not
+            // send the old login's password.
+            let stored = bundle::load(&creds, &c.slot, &c.account)?.and_then(|b| b.password);
             let explicit = args.login.source.stdin
                 || args.login.source.from_env.is_some()
                 || args.op.op.is_some();
@@ -366,7 +368,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                             .source
                             .read_with_op(&op, &OnePassword::new(), prompt)?;
                     let keep = secret.expose().to_string();
-                    bundle::update(&creds, &c.slot, |b| b.password = Some(keep))?;
+                    bundle::update(&creds, &c.slot, &c.account, |b| b.password = Some(keep))?;
                     secret
                 }
             };
@@ -386,7 +388,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             status.username = account.clone();
             if let Some(account) = account {
                 let creds = Store::for_binary(BIN)?;
-                let b = creds.load(&p.slot)?.unwrap_or_default();
+                let b = bundle::load(&creds, &p.slot, &account)?.unwrap_or_default();
                 status.credential_in_keychain = Some(b.password.is_some());
                 status.authenticated = b.has_session();
                 if b.parked.is_some() && !cli.common.quiet {
@@ -404,7 +406,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     status.authenticated = valid;
                     if valid {
                         let jar = http.jar.clone();
-                        bundle::update(&creds, &c.slot, |b| b.jar = Some(jar))?;
+                        bundle::update(&creds, &c.slot, &c.account, |b| b.jar = Some(jar))?;
                     }
                 }
             }
@@ -448,7 +450,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     *s = Settings::default();
                     Ok(())
                 })?;
-                store.save(&p.cfg)?;
+                config::save(store, &p.cfg)?;
             }
             if !cli.common.quiet {
                 eprintln!(
@@ -472,16 +474,20 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
         }
         AuthCmd::SetCredential(args) => {
             let p = profile(cli, store)?;
-            session::account(&p.settings, &p.name, None)?;
+            let account = session::account(&p.settings, &p.name, None)?;
             let creds = Store::for_binary(BIN)?;
-            if creds.load(&p.slot)?.and_then(|b| b.password).is_some() && !args.overwrite {
+            if bundle::load(&creds, &p.slot, &account)?
+                .and_then(|b| b.password)
+                .is_some()
+                && !args.overwrite
+            {
                 return Err(CliError::Usage(
                     "a password is already stored; pass --overwrite to replace it".into(),
                 ));
             }
             let secret = args.source.read(None)?;
             let keep = secret.expose().to_string();
-            bundle::update(&creds, &p.slot, |b| b.password = Some(keep))?;
+            bundle::update(&creds, &p.slot, &account, |b| b.password = Some(keep))?;
             if !cli.common.quiet {
                 eprintln!("password stored");
             }
@@ -491,10 +497,14 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
 }
 
 fn finish_login(cli: &Cli, c: &Ctx, jar: Jar) -> Result<(), CliError> {
-    bundle::update(c.store, &c.slot, |b| b.jar = Some(jar))?;
+    bundle::update(c.store, &c.slot, &c.account, |b| b.jar = Some(jar))?;
     let mut status = AuthStatus::new(true, true, AuthMethod::Password);
     status.username = Some(c.account.clone());
-    status.credential_in_keychain = Some(c.store.load(&c.slot)?.and_then(|b| b.password).is_some());
+    status.credential_in_keychain = Some(
+        bundle::load(c.store, &c.slot, &c.account)?
+            .and_then(|b| b.password)
+            .is_some(),
+    );
     status.session_valid = Some(true);
     if cli.common.json {
         status.emit(true);
@@ -513,19 +523,26 @@ fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), Cli
             Ok(())
         }
         ConfigCmd::Show => {
-            // With --profile, that login's effective settings; without, the
-            // file as it is (profile names and settings, no secret).
-            let v = if cli.profile.profile.is_some() {
-                serde_json::to_value(profile(cli, store)?.settings)
+            // With --profile, that login's effective settings
+            // (`profile-settings/v1`: `profile`, `settings`); without, the file
+            // as it is (`config-file/v1`: `profiles`, and any top-level settings
+            // from before profiles). No secret is in either.
+            let (schema, v) = if cli.profile.profile.is_some() {
+                let p = profile(cli, store)?;
+                (
+                    "profile-settings",
+                    serde_json::json!({
+                        "profile": p.name.as_str(),
+                        "settings": serde_json::to_value(&p.settings).unwrap_or_default(),
+                    }),
+                )
             } else {
-                serde_json::to_value(store.load::<Config>()?)
-            }
-            .unwrap_or_default();
-            if cli.common.json {
-                output::json(&v);
-            } else {
-                output::render(&v);
-            }
+                (
+                    "config-file",
+                    serde_json::to_value(store.load::<Config>()?).unwrap_or_default(),
+                )
+            };
+            output::emit(cli.common.json, schema, v, output::render);
             Ok(())
         }
         ConfigCmd::Set { key, value } => {
@@ -534,13 +551,13 @@ fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), Cli
             Settings::default().set(key, value)?;
             let mut p = profile(cli, store)?;
             p.cfg.update_settings(&p.name, |s| s.set(key, value))?;
-            store.save(&p.cfg)
+            config::save(store, &p.cfg)
         }
         ConfigCmd::Unset { key } => {
             Settings::default().unset(key)?;
             let mut p = profile(cli, store)?;
             p.cfg.update_settings(&p.name, |s| s.unset(key))?;
-            store.save(&p.cfg)
+            config::save(store, &p.cfg)
         }
     }
 }
