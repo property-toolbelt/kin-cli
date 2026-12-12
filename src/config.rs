@@ -197,14 +197,14 @@ fn remove_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
 }
 
 /// Make `config.json.pre-profiles` the config file as it is, owner-only and
-/// whole or not at all. With no config file there is nothing to keep, and a
-/// copy stays.
+/// whole or not at all. With no config file a copy goes: 0.2's
+/// `auth logout --forget` deletes the file, and the copy names that login.
 fn keep_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
     let copy = pre_profiles_copy(store)?;
     let failed = |e| CliError::Other(format!("keeping a copy at {}: {e}", copy.display()));
     match std::fs::read(store.path()?) {
         Ok(bytes) => private_file::write(&copy, &bytes, Replace::Always).map_err(failed),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => remove_pre_profiles_copy(store),
         Err(e) => Err(failed(e)),
     }
 }
@@ -768,10 +768,15 @@ mod tests {
         }
         assert!(!read(&path).contains("KIN-2"));
 
-        // Signed out of with 0.2 as well: the copy no longer names the login.
+        // Every setting unset with 0.2: the copy no longer names the login.
         std::fs::write(&path, "{}").unwrap();
         update(&store, |cfg| Ok(cfg.profiles.add(name("work")))).unwrap();
         assert_eq!(read(&copy), "{}");
+
+        // Forgotten with 0.2, which deletes the config: no copy either.
+        std::fs::remove_file(&path).unwrap();
+        update(&store, |cfg| Ok(cfg.profiles.add(name("work")))).unwrap();
+        assert!(path.exists() && !copy.exists());
     }
 
     /// The config write failing after the copy was made: the copy is still

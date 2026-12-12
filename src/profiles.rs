@@ -115,6 +115,7 @@ impl ProfileHost for Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pk_cli_auth::profile::Slot;
     use pk_cli_auth::vault::MemoryKeys;
     use pk_cli_config::profile::command::{run, ProfilesCommand};
     use pk_cli_core::CommonArgs;
@@ -354,6 +355,70 @@ mod tests {
         w.run(remove()).unwrap();
         assert!(w.names().is_empty());
         assert!(w.cfg().legacy.is_empty());
+    }
+
+    /// The CHANGELOG's "Rolling back" steps, there and back: every profile has
+    /// the settings and the sign-in it had, and the copy is 0.2's newest file.
+    #[test]
+    fn the_rollback_steps_give_the_profiles_back() {
+        let w = World::new(serde_json::json!({"username": OLD, "policy": "KIN-1"}));
+        let home = ProfileName::parse("home").unwrap();
+        let work = ProfileName::parse("work").unwrap();
+        let file = |name: &str| w.root.join(name);
+        let set = |name: &ProfileName, key: &str, value: &str| {
+            config::update(&w.config, |cfg| {
+                cfg.update_settings(name, |s| s.set(key, value))
+            })
+            .unwrap();
+        };
+        w.keychain.set(OLD, &Secret::new("{}")).unwrap();
+        w.run(ProfilesCommand::Adopt {
+            name: "home".into(),
+        })
+        .unwrap();
+        w.run(add("work")).unwrap();
+        set(&work, "username", "work@example.com");
+        set(&home, "mailbox", "gro:home");
+        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
+        let before = std::fs::read_to_string(file("config.json")).unwrap();
+
+        // Back to 0.2, which reads the copy and writes only its own keys.
+        std::fs::copy(file("config.json"), file("config.json.profiles")).unwrap();
+        std::fs::copy(file("config.json.pre-profiles"), file("config.json")).unwrap();
+        let mut old = w.cfg().legacy;
+        assert_eq!(old.username.as_deref(), Some(OLD));
+        old.set("policy", "KIN-2").unwrap();
+        let newest = serde_json::to_string(&old).unwrap();
+        std::fs::write(file("config.json"), &newest).unwrap();
+
+        // And to this version again.
+        std::fs::copy(file("config.json"), file("config.json.pre-profiles")).unwrap();
+        std::fs::rename(file("config.json.profiles"), file("config.json")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(file("config.json")).unwrap(),
+            before
+        );
+        assert_eq!(w.names(), ["home", "work"]);
+        let cfg = w.cfg();
+        let settings = cfg.settings(&home).unwrap();
+        assert_eq!(settings.policy.as_deref(), Some("KIN-1"));
+        assert_eq!(settings.mailbox.as_deref(), Some("gro:home"));
+        assert_eq!(
+            cfg.settings(&work).unwrap().username.as_deref(),
+            Some("work@example.com")
+        );
+        let slot = |name| crate::session::slot(&cfg.profiles, name);
+        assert_eq!(slot(&home), Slot::Keychain(OLD.into()));
+        assert!(w.keychain.get(OLD).unwrap().is_some());
+        assert_eq!(slot(&work), Slot::Vault("work/bundle".into()));
+        assert!(w.vault.contains("work/bundle").unwrap());
+
+        // Later writes leave the copy at 0.2's newest file.
+        set(&home, "policy", "KIN-3");
+        assert_eq!(
+            std::fs::read_to_string(file("config.json.pre-profiles")).unwrap(),
+            newest
+        );
     }
 
     /// Removing a profile whose entries are already gone succeeds.

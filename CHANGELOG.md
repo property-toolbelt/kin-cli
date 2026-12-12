@@ -68,15 +68,38 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 
 ### Rolling back
 
-A 0.3.0 config is not one 0.2.x can use: 0.2.x reads only the top-level settings, and
-0.3.0 moves the adopted profile's under it on the first change (`config set|unset`, or
-`auth login --username|--channel`). So the first `profiles adopt` or `profiles add` keeps the
-file as 0.2.x left it, as `config.json.pre-profiles` beside it. To go back to 0.2.x, install
-it and restore that copy over `config.json`. (There is no copy once the adopted profile was
-forgotten or removed.) The adopted sign-in's keychain item never moved, so 0.2.x finds it.
-Changing a setting with 0.2.x drops the `profiles` table: after upgrading again, run
-`kin profiles adopt <NAME>` again, which replaces the copy with the newer file. 0.2.x ignores the `profiles` table, so the vault-kept bundles of profiles added
-since are not reachable from it; they stay in `~/.config/kin/vault/` for 0.3.0.
+0.2.x reads only the top-level settings, and drops the `profiles` section the next time it
+writes the config. 0.3.0 moves the adopted profile's settings out of the top level on their
+first change (`config set|unset`, or `auth login --username|--channel`). So the first
+`profiles adopt` or `profiles add` keeps the file as 0.2.x left it, as
+`config.json.pre-profiles`. To go back, save the 0.3.0 config first, since it holds the
+settings of every profile added since, then restore that copy and install 0.2.x:
+
+```sh
+cd ~/.config/kin                              # or where `kin config path` says
+cp config.json config.json.profiles           # the profiles, for later
+cp config.json.pre-profiles config.json
+```
+
+There is no `config.json.pre-profiles` once the adopted profile was forgotten or removed:
+skip that line, and sign in again with 0.2.x. Otherwise 0.2.x finds its sign-in, because the
+keychain item never moved. It cannot reach the sign-ins of profiles added since; they stay
+in `~/.config/kin/vault/`.
+
+To get the profiles back, install 0.3.0 again and, before any other `kin` command:
+
+```sh
+cd ~/.config/kin
+cp config.json config.json.pre-profiles       # 0.2.x's newest settings, for another way back
+mv config.json.profiles config.json
+```
+
+Every profile then has the settings and the sign-in it had, the adopted one included, with
+no `profiles adopt` to run. A setting changed with 0.2.x in between is only in
+`config.json.pre-profiles`: set it again with `kin --profile <NAME> config set`. A login that
+0.2.x signed out of needs `kin --profile <NAME> auth login`. If that was with
+`auth logout --forget`, there is no `config.json` to copy: delete `config.json.pre-profiles`
+in place of the first `cp`.
 
 ## 0.2.1 — 2026-11-04
 
