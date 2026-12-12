@@ -87,7 +87,15 @@ impl ProfileHost for Host<'_> {
                 config::forget_pre_profiles(self.config, name, account)?;
             }
             None => {
+                // By name first: `remove_profile` cannot tell whose an entry is
+                // that does not decrypt, nor list any without the vault's key.
+                self.vault
+                    .delete(&format!("{name}/{}", crate::bundle::ENTRY))?;
                 let moved = self.vault.remove_profile(name.as_str())?;
+                // A vault never written has no key to remove.
+                if self.vault.dir().exists() {
+                    self.vault.clear_if_empty()?;
+                }
                 self.note(&moved);
             }
         }
@@ -116,7 +124,7 @@ impl ProfileHost for Host<'_> {
 mod tests {
     use super::*;
     use pk_cli_auth::profile::Slot;
-    use pk_cli_auth::vault::MemoryKeys;
+    use pk_cli_auth::vault::{MemoryKeys, KEY_ACCOUNT};
     use pk_cli_config::profile::command::{run, ProfilesCommand};
     use pk_cli_core::CommonArgs;
     use pk_cli_secrets::Secret;
@@ -142,12 +150,15 @@ mod tests {
         root: PathBuf,
         config: ConfigStore,
         keychain: MemoryKeys,
+        /// Where the vault's key is kept.
+        vault_keys: std::sync::Arc<MemoryKeys>,
         vault: Vault,
     }
 
     impl World {
         fn new(config: serde_json::Value) -> Self {
             let root = dir();
+            let vault_keys = std::sync::Arc::new(MemoryKeys::new());
             let path = root.join("config.json");
             std::fs::write(&path, config.to_string()).unwrap();
             World {
@@ -156,7 +167,8 @@ mod tests {
                     .with_override(Some(path))
                     .with_lock_dir(root.join("lock")),
                 keychain: MemoryKeys::new(),
-                vault: Vault::new(MemoryKeys::new(), root.join("vault")),
+                vault: Vault::new(vault_keys.clone(), root.join("vault")),
+                vault_keys,
             }
         }
 
@@ -358,9 +370,9 @@ mod tests {
     }
 
     /// The `sh` blocks under "Rolling back" in CHANGELOG.md: to 0.2, to this
-    /// version again, and that after 0.2 deleted its config.
+    /// version again, that after 0.2 deleted its config, and deleting the copies.
     #[cfg(unix)]
-    fn rollback_steps() -> [String; 3] {
+    fn rollback_steps() -> [String; 4] {
         let text = include_str!("../CHANGELOG.md");
         let section = text.split_once("\n### Rolling back\n").unwrap().1;
         let section = section.split_once("\n## ").unwrap().0;
@@ -441,7 +453,7 @@ mod tests {
         let before = std::fs::read_to_string(file("config.json")).unwrap();
 
         // Back to 0.2, which reads the copy and writes only its own keys.
-        let [to_0_2, back, back_after_forget] = rollback_steps();
+        let [to_0_2, back, back_after_forget, delete_copies] = rollback_steps();
         w.sh_twice(&to_0_2);
         assert_eq!(w.files()[1].as_deref(), Some(before.as_str()));
         let mut old = w.cfg().legacy;
@@ -478,13 +490,58 @@ mod tests {
             std::fs::read_to_string(file("config.json.pre-profiles")).unwrap(),
             newest
         );
+
+        // Leaving for good: the added profile goes with the vault's key, and
+        // 0.2's config and sign-in stay.
+        w.run(ProfilesCommand::Remove {
+            name: "work".into(),
+            force: true,
+        })
+        .unwrap();
+        assert!(w.vault.names().unwrap().is_empty());
+        assert!(w.vault_keys.get(KEY_ACCOUNT).unwrap().is_none());
+        w.sh_twice(&to_0_2);
+        for _ in 0..2 {
+            w.sh(&delete_copies).unwrap();
+            assert_eq!(w.files(), [Some(newest.clone()), None, None]);
+        }
+        assert!(w.keychain.get(OLD).unwrap().is_some());
+    }
+
+    /// Removing a profile takes its entry when that does not decrypt, and the
+    /// vault's key only with the last entry.
+    #[test]
+    fn a_remove_takes_a_damaged_entry_and_the_key_with_the_last() {
+        let w = World::new(serde_json::json!({}));
+        let remove = |name: &str| {
+            w.run(ProfilesCommand::Remove {
+                name: name.into(),
+                force: true,
+            })
+            .unwrap()
+        };
+        w.run(add("work")).unwrap();
+        w.run(add("home")).unwrap();
+        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
+        for file in std::fs::read_dir(w.vault.dir()).unwrap().flatten() {
+            if !file.file_name().to_string_lossy().starts_with('.') {
+                std::fs::write(file.path(), b"PKV1 damaged").unwrap();
+            }
+        }
+        w.vault.put("home/bundle", &Secret::new("{}")).unwrap();
+
+        remove("work");
+        assert!(!w.vault.contains("work/bundle").unwrap());
+        assert!(w.vault_keys.get(KEY_ACCOUNT).unwrap().is_some());
+        remove("home");
+        assert!(w.vault_keys.get(KEY_ACCOUNT).unwrap().is_none());
     }
 
     /// The same steps with no copy to restore, and after 0.2 deleted the config.
     #[cfg(unix)]
     #[test]
     fn the_rollback_steps_lose_nothing_where_a_file_is_missing() {
-        let [to_0_2, back, back_after_forget] = rollback_steps();
+        let [to_0_2, back, back_after_forget, _] = rollback_steps();
         let config = serde_json::json!({"profiles": {"work": {"policy": "KIN-1"}}});
         let w = World::new(config.clone());
         let kept = Some(config.to_string());

@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pk_cli_auth::otp::{ParkedLogin, ParkingSlot};
 use pk_cli_auth::profile::Slot;
@@ -223,14 +223,20 @@ fn decode(stored: &Secret) -> Result<Bundle, CliError> {
 
 type ItemRead = Result<Option<Secret>, CliError>;
 
+/// A read in the background: the account asked for, and what the keychain
+/// answered with when it did.
+type Waiting = (String, Receiver<(Instant, ItemRead)>);
+
 /// Keychain reads that give up after `wait`, as `Vault::bound_key_reads` holds
 /// the vault's key to: one that has not answered goes on in the background, and
 /// until it does every read fails at once instead of raising another dialog.
-/// Its answer then serves the next read, so one "Allow" is not lost.
+/// Its answer then serves the next read, so one "Allow" is not lost, if that
+/// comes within `wait` of it. An older one is dropped and the item read again:
+/// unlike the vault's key, it changes with every sign-in and logout.
 struct BoundedItem {
     keys: Arc<dyn KeyStore>,
     wait: Duration,
-    waiting: Mutex<Option<(String, Receiver<ItemRead>)>>,
+    waiting: Mutex<Option<Waiting>>,
 }
 
 impl BoundedItem {
@@ -246,22 +252,23 @@ impl BoundedItem {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((asked, answer)) = waiting.take() {
             match answer.try_recv() {
-                Ok(read) if asked == account => return read,
+                Ok((at, read)) if asked == account && at.elapsed() <= self.wait => return read,
                 Err(TryRecvError::Empty) => {
                     *waiting = Some((asked, answer));
                     return Err(unanswered());
                 }
-                // Another account's answer, or a read that died: ask anew.
+                // An old answer, another account's, or a read that died: ask anew.
                 Ok(_) | Err(TryRecvError::Disconnected) => {}
             }
         }
         let (tx, answer) = mpsc::channel();
         let (keys, asked) = (Arc::clone(&self.keys), account.to_string());
         std::thread::spawn(move || {
-            let _ = tx.send(keys.get(&asked));
+            let read = keys.get(&asked);
+            let _ = tx.send((Instant::now(), read));
         });
         match answer.recv_timeout(self.wait) {
-            Ok(read) => read,
+            Ok((_, read)) => read,
             Err(RecvTimeoutError::Timeout) => {
                 *waiting = Some((account.to_string(), answer));
                 Err(unanswered())
@@ -664,53 +671,100 @@ mod tests {
         }
     }
 
-    /// A keychain that does not answer: the read gives up, no second one is made
-    /// while it waits, and its answer serves the next call.
-    #[test]
-    fn a_bounded_read_gives_up_and_asks_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Slow {
-            reads: Arc<AtomicUsize>,
-            answer: Mutex<Receiver<()>>,
+    /// A keychain item whose first read waits on a dialog; later ones do not.
+    #[derive(Clone)]
+    struct Dialog {
+        item: Arc<Mutex<Option<&'static str>>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        allow: Arc<Mutex<Receiver<()>>>,
+        answered: mpsc::Sender<()>,
+    }
+
+    impl KeyStore for Dialog {
+        fn get(&self, _: &str) -> Result<Option<Secret>, CliError> {
+            use std::sync::atomic::Ordering;
+            let first = self.reads.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
+                self.allow.lock().unwrap().recv().unwrap();
+            }
+            let read = self.item.lock().unwrap().map(Secret::new);
+            if first {
+                self.answered.send(()).unwrap();
+            }
+            Ok(read)
         }
-        impl KeyStore for Slow {
-            fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                self.answer.lock().unwrap().recv().unwrap();
-                Ok(Some(Secret::new(account)))
-            }
-            fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
-                unreachable!()
-            }
-            fn delete(&self, _: &str) -> Result<bool, CliError> {
-                unreachable!()
-            }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CliError> {
+            unreachable!()
         }
-        let reads = Arc::new(AtomicUsize::new(0));
-        let (allow, answer) = mpsc::channel();
-        let item = BoundedItem::new(
-            Slow {
-                reads: Arc::clone(&reads),
-                answer: Mutex::new(answer),
-            },
-            Duration::from_millis(50),
-        );
+        fn delete(&self, _: &str) -> Result<bool, CliError> {
+            unreachable!()
+        }
+    }
+
+    const EMAIL: &str = "pat@example.com";
+
+    /// A bounded read of `Dialog` that gave up, and the answer given since.
+    fn answered_late(wait: Duration) -> (BoundedItem, Dialog) {
+        let (press, allow) = mpsc::channel();
+        let (answered, landed) = mpsc::channel();
+        let keychain = Dialog {
+            item: Arc::new(Mutex::new(Some("old session"))),
+            reads: Arc::default(),
+            allow: Arc::new(Mutex::new(allow)),
+            answered,
+        };
+        let item = BoundedItem::new(keychain.clone(), wait);
         for _ in 0..3 {
-            let e = item.get("pat@example.com").unwrap_err();
+            let e = item.get(EMAIL).unwrap_err();
             assert_eq!(e.reason(), Some(Reason::CredentialUnreadable));
         }
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(keychain.reads(), 1, "one dialog, however many calls");
+        press.send(()).unwrap();
+        landed.recv().unwrap();
+        (item, keychain)
+    }
 
-        allow.send(()).unwrap();
-        let read = (0..200)
+    impl Dialog {
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The next read that answers.
+    fn next(item: &BoundedItem) -> Option<String> {
+        (0..500)
             .find_map(|_| {
                 std::thread::sleep(Duration::from_millis(10));
-                item.get("pat@example.com").ok()
+                item.get(EMAIL).ok()
             })
-            .unwrap()
-            .unwrap();
-        assert_eq!(read.expose(), "pat@example.com");
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
+            .expect("the keychain answers")
+            .map(|read| read.expose().to_string())
+    }
+
+    /// A keychain that does not answer: the read gives up, no second one is made
+    /// while it waits, and its answer serves a call made soon after.
+    #[test]
+    fn a_bounded_read_gives_up_and_asks_once() {
+        let (item, keychain) = answered_late(Duration::from_secs(1));
+        assert_eq!(next(&item).as_deref(), Some("old session"));
+        assert_eq!(keychain.reads(), 1);
+        // It serves one call; the next reads the item.
+        assert_eq!(next(&item).as_deref(), Some("old session"));
+        assert_eq!(keychain.reads(), 2);
+    }
+
+    /// An answer nobody called for in time is dropped: the item is read again, so
+    /// a sign-in or a logout made meanwhile holds.
+    #[test]
+    fn a_late_answer_does_not_outlive_a_sign_in_or_a_logout() {
+        for now in [Some("new session"), None] {
+            let wait = Duration::from_millis(50);
+            let (item, keychain) = answered_late(wait);
+            *keychain.item.lock().unwrap() = now;
+            std::thread::sleep(wait * 4);
+            assert_eq!(next(&item).as_deref(), now);
+            assert!(keychain.reads() > 1);
+        }
     }
 
     #[test]

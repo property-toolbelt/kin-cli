@@ -78,7 +78,8 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 - A `kin` command or `auth status --verify` that finishes after an `auth logout` no longer puts
   the session back.
 - `profiles add` says so when a sign-in from before profiles is still in no profile.
-- `auth logout --forget` also removes the vault's keychain key once no profile's entry is left.
+- `auth logout --forget` and `profiles remove` also remove the vault's keychain key once no
+  profile's entry is left.
 - With no profile yet, the error for a missing `--profile` names `kin profiles adopt <NAME>`
   beside `kin profiles add <NAME>`.
 - cli-common v0.51.0, up from v0.29.0.
@@ -90,7 +91,17 @@ writes the config. 0.3.0 moves the adopted profile's settings out of the top lev
 first change (`config set|unset`, or `auth login --username|--channel`). So the first
 `profiles adopt` or `profiles add` keeps the file as 0.2.x left it, as
 `config.json.pre-profiles`. To go back, save the 0.3.0 config first, since it holds the
-settings of every profile added since, then restore that copy:
+settings of every profile added since, then restore that copy. To leave 0.3.0 for good, read
+the last part of this section first.
+
+0.2.x does not know `--profile` and exits 2 on it, so take it out of every caller: scripts, MCP
+client settings, and the `kin mcp --http` launchd agent, which launchd would otherwise keep
+restarting. Stop the agent first, and remove `<string>--profile</string>` and the name after it
+from `ProgramArguments` in its plist:
+
+```console
+$ launchctl bootout gui/$(id -u)/com.piekstra.kin-mcp-http
+```
 
 ```sh
 test ! -e ~/.config/kin/config.json.profiles &&
@@ -117,6 +128,12 @@ of using the stored one. `auth status --verify` cannot tell: it checks that the 
 not whose it is. If `op_ref` is set, the password comes from there, so for another login than
 the restored one run `kin config unset op_ref` first.
 
+Then start the agent again:
+
+```console
+$ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.piekstra.kin-mcp-http.plist
+```
+
 - There is no `config.json.pre-profiles` when 0.3.0 wrote the first config, or once the
   adopted profile was forgotten or removed. The last line then fails with the config saved:
   go on, and sign in again with 0.2.x.
@@ -125,10 +142,10 @@ the restored one run `kin config unset op_ref` first.
   restored file: set it again, the login first, as above.
 - 0.2.x cannot reach the sign-ins of profiles added since. They stay in
   `~/.config/kin/vault/`.
-- `config.json.profiles` names your logins, and no `kin` command removes it. Delete it if you
-  are not going back to 0.3.0.
+- `config.json.profiles` names your logins, and no `kin` command removes it.
 
-To get the profiles back, install 0.3.0 again and, before any other `kin` command:
+To get the profiles back, stop the agent with the same `bootout`, install 0.3.0 again and,
+before any other `kin` command:
 
 ```sh
 test -e ~/.config/kin/config.json.profiles &&
@@ -168,6 +185,31 @@ with no `profiles adopt` to run. What 0.2.x changed in between is not in the fil
 - `auth login --username|--channel`: run `kin --profile <NAME> auth login` with the same
   flags, and for another login with `--overwrite`, first, as above.
 - `auth logout`: run `kin --profile <NAME> auth login`.
+
+Last, put `--profile` and the name back in every caller and in the agent's plist, and start the
+agent with the same `bootstrap`.
+
+To leave 0.3.0 for good, remove every profile added under it while 0.3.0 is still installed (if
+you went back already, get the profiles back first). 0.2.x cannot reach or remove their
+sign-ins:
+
+```console
+$ kin profiles list
+$ kin profiles remove <NAME>      # each one but the profile made by `kin profiles adopt`
+```
+
+Keep the adopted profile: removing it deletes the sign-in 0.2.x uses. Then go back as above,
+and when 0.2.x works, delete the two copies, which name your logins:
+
+```sh
+rm -f ~/.config/kin/config.json.profiles ~/.config/kin/config.json.pre-profiles
+```
+
+What stays is what 0.2.x uses: `config.json`, and in the keychain (service `piekstra.kin`) its
+sign-in and the `mcp --http` token. The vault's entries and its keychain key went with the last
+profile in it. `~/.config/kin/vault/` and `config.json.lock` hold no secret and no name then, and
+can be deleted too, unless `profiles remove` said that some files did not decrypt: those may
+still hold a sign-in.
 
 ## 0.2.1 — 2026-11-04
 

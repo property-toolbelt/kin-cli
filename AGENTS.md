@@ -54,8 +54,9 @@ started without one is a usage error naming the flag and the profiles.
 - `auth logout --forget` on the adopted profile also ends the adoption: the
   item is deleted and `legacy_credential` (the old login's email) dropped, so
   its next sign-in is kept in the vault (`config::forget_login`).
-- `auth logout --forget` deletes the profile's vault entry, then the vault's
-  key when no entry at all is left (`Store::forget`, `Vault::clear_if_empty`).
+- `auth logout --forget` and `profiles remove` delete the profile's vault
+  entry, one that does not decrypt too, then the vault's key when no entry is
+  left (`Store::forget`, `Vault::clear_if_empty`).
 - Every command a message prints carries `--profile`: the profile's name
   where it is known (`Ctx::command`), else `<NAME>`.
 - Every config write is a locked read-modify-write: `config::update` (the

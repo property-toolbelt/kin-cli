@@ -30,7 +30,11 @@
 //!
 //! Nobody may be watching a server, so its keychain reads are bounded and one vault
 //! serves every call (`Store::for_server`): a dialog left open is an error that says
-//! so, never a call that hangs, nor one more dialog per call.
+//! so, never a call that hangs, nor one more dialog per call. An answer that comes
+//! after its call gave up serves a call made within the same 20 seconds, and is
+//! otherwise dropped for a new read, so it never outlives a later sign-in by more.
+//! What went wrong reaches the model as a fixed message saying what to do
+//! ([`unread`]), never as the error's detail.
 //!
 //! A policy number becomes a path only after the portal's own list has named it, so
 //! no argument can reach another customer's policy or any other page; `pick_policy`

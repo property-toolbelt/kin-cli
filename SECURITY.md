@@ -21,6 +21,12 @@
   after that replaces it. It names the adopted login in the same way. Both are
   readable by you alone. `auth logout --forget` and `profiles remove` of the
   adopted profile remove that login's email from the config and delete the copy.
+  Every place that can hold a login's email: `config.json` and
+  `config.json.pre-profiles`; `config.json.profiles`, if you made it by the
+  CHANGELOG's "Rolling back" steps (no `kin` command removes that one); each
+  profile's entry in `~/.config/kin/vault/`, encrypted; and the adopted
+  profile's keychain item, which is named after the email it was made for.
+  `config.json.lock` and the vault's file names hold none.
 - **Logs and errors carry URL paths only.** Document downloads redirect to
   pre-signed S3 URLs whose query string is a working credential; `kin`
   never prints it and never sends the Kin session cookie to S3.
@@ -66,11 +72,11 @@ commands advance the stored session, and every new server starts from it, which 
 means each launch or session of the client. So if it has gone stale, `kin --profile <NAME>
 auth login` is needed even though the session was in use. A missing or lapsed session is
 an error asking the user to run `kin --profile <NAME> auth login` in a terminal. A keychain
-error reaches the model only as "could not be read": its detail can name the login email
-and quote the item, so `kin --profile <NAME> auth status` shows that in the terminal. The
-server waits at most 20 seconds for a keychain dialog, and raises no second one while one is
-open. The
-Claude Desktop extension (`.mcpb`) takes one setting, the profile's name, and so holds no
+or vault error reaches the model only as a fixed message saying what to do: answer the
+keychain's dialog, restart a server that cannot reach the keychain, sign in again to replace
+a damaged session, or check `kin --profile <NAME> auth status`. Its detail can name the login
+email and quote the item, so only the terminal shows that. The server waits at most 20
+seconds for a keychain dialog, and raises no second one while one is open. The Claude Desktop extension (`.mcpb`) takes one setting, the profile's name, and so holds no
 credential of its own; on macOS its bundled binary needs the user's approval, once, to
 read the `piekstra.kin` keychain item it reads.
 
