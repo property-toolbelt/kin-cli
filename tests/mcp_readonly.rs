@@ -715,6 +715,8 @@ fn a_server_follows_its_profile_and_not_the_name() {
             Some(PROFILE.into()),
         ));
         let call = || call(&tools, "kin_policies", json!({}));
+        let given = pk_cli_mcp::instructions(&tools);
+        assert!(!given.contains("--profile home"), "{given}");
         if called_first {
             assert!(!call().is_error());
         }

@@ -833,9 +833,11 @@ const TOOL_NAMES: [&str; 4] = [
 ];
 
 impl<R: Reads> Toolset for KinTools<R> {
-    /// Made anew for each error, as the profile can have been renamed.
+    /// Names no profile: the instructions made from it are given once, at the
+    /// start, and the name can be another login's by the time they are
+    /// followed. An error names it (`call`).
     fn server(&self) -> Server {
-        let command = self.reads.command();
+        let command = format!("{BIN} --profile <NAME>");
         Server::new(BIN, env!("CARGO_PKG_VERSION"), "Kin Insurance", "kin")
             .instructions(format!(
                 "Access here is read-only: no tool can pay a bill, change a policy or its \
@@ -907,8 +909,13 @@ impl<R: Reads> Toolset for KinTools<R> {
             "kin_payments" => self.payments(args),
             _ => Err(ToolError::other(format!("unknown tool `{name}`"))),
         };
-        // The shared remedy for these names `kin auth status`, which needs the profile.
+        // The shared remedies name no profile.
         result.map_err(|e| match e.kind() {
+            ErrorKind::Auth => e.with_fix(format!(
+                "Ask the user to run `{} auth login` in a terminal, then call the tool again. Tools \
+                 never sign in or create credentials themselves",
+                self.reads.command()
+            )),
             ErrorKind::Other => e.with_fix(format!(
                 "If it persists, ask the user to check `{} auth status` and `{BIN} --version` in \
                  a terminal",
