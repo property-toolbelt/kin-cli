@@ -17,7 +17,7 @@ from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.56.0**
 | `src/bundle.rs` | a profile's one bundle (password, session, parked login), where its `Slot` keeps it, and its two views (password source, parking slot) |
 | `src/jar.rs` | the cookie jar that survives between runs |
 | `src/config.rs` | non-secret settings, per profile (`Config::settings`) |
-| `src/profiles.rs` | `kin profiles …`: the `ProfileHost` that moves and removes what is kept under a profile's name |
+| `src/profiles.rs` | `kin profiles …`: the `ProfileHost` that removes what is kept under a profile's storage name, and lists and removes leftovers |
 | `src/mcp.rs` | `kin mcp`: read-only tools over a read path that never signs in and never writes the keychain; its module doc says why |
 | `docs/api.md` | every request, hook and trap — read it before touching a parser |
 
@@ -49,7 +49,13 @@ started without one is a usage error naming the flag and the profiles.
 - Every write of a bundle goes through `bundle::Guarded`: under the refresh
   lock, and only while the profile is there and still for the login the command
   started for (`GONE`, `ACCOUNT_MISMATCH`). `auth logout` ends at Kin every
-  session it deletes, through cli-common's `SignOut` (`session::sign_out`).
+  session it deletes, through cli-common's `SignOut` (`session::sign_out`),
+  with `--forget` another login's too, and says when Kin did not confirm one.
+- `auth reset` (`bundle::reset`) is for a lost vault key alone: nothing can be
+  signed out then. With a key that reads it refuses.
+- `kin mcp` looks its profile up as it starts (`LivePortal::new`) and stays
+  with it. `auth logout --forget` gives the profile a new storage name, so a
+  server from before it must be started again, and says so.
 - Only `bundle::is_lost` (a key that is gone, a bundle that does not read)
   counts as a lost sign-in. A key that was not given, with the dialog denied or
   not answered (`Reason::KeyNotRead`), stops the command with nothing changed.
@@ -122,7 +128,8 @@ keeps that to one item however many profiles there are. Every
 
 - `--json` on every command, one schema-tagged DTO on stdout, diagnostics on
   stderr. Exit codes: 0 ok, 1 other, 2 usage, 3 auth, 4 not
-  found, 5 upstream or the config lock held for 10 s, 6 unconfirmed.
+  found, 5 upstream, or the config or token-refresh lock held too long
+  (`deleted_lock_held`: already deleted, run again), 6 unconfirmed.
 - Arguments are validated before the keychain or the network is touched.
 - A stored bundle that does not read is `bundle::UNREADABLE`: a sign-in
   replaces it (`bundle::store_password`), `auth logout --forget` removes it,

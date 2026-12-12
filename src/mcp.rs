@@ -145,14 +145,22 @@ impl Rotated {
 
 impl<V> LivePortal<V> {
     pub fn new(base: &str, vault: V, config: ConfigStore, profile: Option<String>) -> Self {
-        Self {
+        let server = Self {
             base: base.to_string(),
             vault,
             config,
             profile,
             pinned: OnceLock::new(),
             rotated: Mutex::default(),
+        };
+        // The profile is looked up as the server starts: by the first call it can
+        // have been renamed, and its name be another's. It reads the config only.
+        // One that does not read yet, or has no such profile, is tried again on
+        // each call.
+        if let (Some(given), Ok(cfg)) = (&server.profile, server.config.load::<Config>()) {
+            let _ = server.named(given, &cfg.profiles);
         }
+        server
     }
 
     fn lock(&self) -> MutexGuard<'_, Rotated> {
@@ -184,6 +192,10 @@ impl<V> LivePortal<V> {
             None => "was started without `--profile`".to_string(),
             Some(given) => match self.named(given, &cfg.profiles) {
                 Ok(name) => return Ok(name),
+                Err(_) if self.pinned.get().is_some() => format!(
+                    "was started for profile `{given}`, which was removed or forgotten (`{BIN} auth \
+                     logout --forget`) since"
+                ),
                 Err(_) => format!("was started for profile `{given}`, which is not configured"),
             },
         };

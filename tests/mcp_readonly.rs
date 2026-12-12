@@ -703,21 +703,48 @@ fn another_logins_session_is_never_sent() {
 /// a rename, and never for another that got the name since.
 #[test]
 fn a_server_follows_its_profile_and_not_the_name() {
+    let ours = json!({"storage_name": "home", "username": ACCOUNT});
+    let other = json!({"storage_name": "home.0a1b2c3d4e5f6a7b", "username": "other@example.com"});
+    // Also when the name went to another before the first call.
+    for called_first in [true, false] {
+        let (_, stub, vault) = signed_in(Arc::new(|_, t| fixtures(t)));
+        let path = config_file(&home(json!({"username": ACCOUNT})));
+        let tools = KinTools::new(LivePortal::new(
+            &stub.base,
+            vault,
+            ConfigStore::new("kin").with_override(Some(path.clone())),
+            Some(PROFILE.into()),
+        ));
+        let call = || call(&tools, "kin_policies", json!({}));
+        if called_first {
+            assert!(!call().is_error());
+        }
+        let write = |v: Value| std::fs::write(&path, v.to_string()).unwrap();
+        write(json!({"profiles": {"house": ours, "home": other}}));
+        assert!(!call().is_error());
+        // Removed, or forgotten, which gives it another storage name.
+        write(json!({"profiles": {"home": other}}));
+        let said = fails_with(&call(), "usage");
+        assert!(said.contains("removed or forgotten"), "{said}");
+        assert!(said.contains("start the server again"), "{said}");
+    }
+}
+
+/// A config that does not read as the server starts, or has no such profile yet,
+/// is looked at again on each call.
+#[test]
+fn a_server_started_before_its_profile_finds_it_later() {
     let (_, stub, vault) = signed_in(Arc::new(|_, t| fixtures(t)));
-    let path = config_file(&home(json!({"username": ACCOUNT})));
+    let path = config_file(&json!({}));
+    std::fs::write(&path, "{nope").unwrap();
     let tools = KinTools::new(LivePortal::new(
         &stub.base,
         vault,
         ConfigStore::new("kin").with_override(Some(path.clone())),
         Some(PROFILE.into()),
     ));
-    let works = || !call(&tools, "kin_policies", json!({})).is_error();
-    assert!(works());
-    let write = |v: Value| std::fs::write(&path, v.to_string()).unwrap();
-    let ours = json!({"storage_name": "home", "username": ACCOUNT});
-    let other = json!({"storage_name": "home.0a1b2c3d4e5f6a7b", "username": "other@example.com"});
-    write(json!({"profiles": {"house": ours, "home": other}}));
-    assert!(works());
-    write(json!({"profiles": {"home": other}}));
-    assert!(!works());
+    assert!(call(&tools, "kin_policies", json!({})).is_error());
+    let ready = home(json!({"username": ACCOUNT}));
+    std::fs::write(&path, ready.to_string()).unwrap();
+    assert!(!call(&tools, "kin_policies", json!({})).is_error());
 }

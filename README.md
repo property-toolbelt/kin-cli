@@ -93,6 +93,7 @@ kin --profile home auth login --code 123456                # finish a parked log
 | `profiles list\|add\|rename\|remove\|adopt` | `profile-list/v1` / `profile-change/v1`; needs no `--profile` |
 | `profiles leftovers [--remove STORAGE_NAME]` | `profile-leftovers/v1` / `profile-leftover-removed/v1`; needs no `--profile` |
 | `auth login` / `status [--verify]` / `logout [--forget]` / `set-credential` | `auth-status/v1` |
+| `auth reset [--force]` | `auth-reset/v1`: removes every sign-in from the vault when its key is lost and none can be read; asks first, needs no `--profile` |
 | `policies list` | `policy-list/v1` |
 | `policies get [POLICY] [--term current\|previous\|YYYY-MM-DD]` | `policy/v1`: coverage limits, deductibles, flood endorsement and its premium, other features, discounts, lender |
 | `documents list [--policy P] [--term T]` | `document-list/v1` (documents/v1 profile) |
@@ -104,12 +105,15 @@ kin --profile home auth login --code 123456                # finish a parked log
 
 Every command takes `--json` (one schema-tagged document on stdout), `-v`,
 `-q`. Every command in the table but `profiles`, `config path|show`, `mcp`'s
-tool list, `info`, `completions` and `self-update` needs `--profile <NAME>`.
+tool list, `auth reset`, `info`, `completions` and `self-update` needs
+`--profile <NAME>`.
 
 Exit codes: 0 ok, 1 another failure (such as a profile another command changed
-meanwhile), 2 usage, 3 sign-in needed, 4 not found, 5 Kin answered
-unexpectedly, or another `kin` held the config lock for 10 seconds (nothing
-was changed; try again), 6 a confirmation that could not be asked.
+meanwhile), 2 usage, 3 sign-in needed, or the profile was set to another Kin
+login while the command ran (reason `account_mismatch`; nothing was stored), 4
+not found, 5 Kin answered unexpectedly, or another `kin` held a lock too long
+(try again; with reason `deleted_lock_held`, what was stored has already been
+deleted: run the same command again), 6 a confirmation that could not be asked.
 
 `POLICY` is a policy number or a unique part of its address; the
 default is the profile's `policy`, else the account's only (or only active)

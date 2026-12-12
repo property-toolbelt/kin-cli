@@ -44,6 +44,7 @@ fn every_command_renders_help() {
         vec!["auth", "status", "--help"],
         vec!["auth", "logout", "--help"],
         vec!["auth", "set-credential", "--help"],
+        vec!["auth", "reset", "--help"],
         vec!["profiles", "--help"],
         vec!["profiles", "add", "--help"],
         vec!["profiles", "adopt", "--help"],

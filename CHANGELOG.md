@@ -26,12 +26,18 @@ item is renamed.
   another command stored while the first was being signed out. It was then live at Kin with
   nothing left here to end it. Every version before this has the fault. `auth logout` now signs out
   each session it deletes, also when it cannot have the lock in time (exit 5, reason
-  `deleted_lock_held`; run it again).
+  `deleted_lock_held`; run it again), and with `--forget` another login's session that is still
+  stored for the profile. When Kin does not confirm a sign-out, it says so: that session may work
+  there until it lapses.
+- After `auth logout --forget`, start a running `kin mcp` of the profile again, with or without
+  `--http`: it serves the profile no more, and says so. The logout says it too.
+- New: `kin auth reset` removes every sign-in from the vault when the vault's key is lost and none
+  can be read, also those no profile has. It asks first (`--force`), and refuses while the key reads.
 - `auth login` and `auth set-credential` check that the sign-in could be stored before they read a
   password or send a code. A keychain dialog that is denied or not answered stops them there.
 - The reason of a keychain that did not give the key is `key_not_read`, also in `auth login`. It was
   missing for a denied dialog and `credential_unreadable` for one nobody answered.
-- `kin profiles leftovers` with the vault's key lost names the command that mends it.
+- Errors of a lost vault key name `kin auth reset`, also from `kin profiles leftovers`.
 - `kin mcp` acts for the profile it was started for, also after a rename, and never for another
   profile that gets its name.
 - Messages name the profile as it is called when they are printed.
@@ -50,8 +56,9 @@ cp -n ~/.config/kin/config.json ~/.config/kin/config.json.0.3
 
 To go back, install 0.3.0 and put the copy back over `config.json`. A profile added since is
 not in it and needs a new sign-in, and one removed since is listed with no sign-in. Without a
-copy, remove each profile added since with 0.4.0 and rename the others to the names they had.
-Do not remove the adopted profile: that deletes the sign-in from before profiles.
+copy, use 0.4.0 to remove each profile added since, and each one `auth logout --forget` was run on
+(add that one again in 0.3.0), and rename the others to the names they had. Do not remove the
+adopted profile: that deletes the sign-in from before profiles.
 
 To go back to 0.2.x, follow "Rolling back" under 0.3.0, which holds for 0.4.0 too.
 

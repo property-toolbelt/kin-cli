@@ -15,7 +15,7 @@ use pk_cli_config::profile::command::ProfilesCommand;
 use pk_cli_config::profile::{ProfileArg, ProfileName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
-use pk_cli_core::{output, resolve, CliError, CommonArgs, Paged, RangeArgs};
+use pk_cli_core::{confirm, output, resolve, CliError, CommonArgs, Paged, RangeArgs};
 use pk_cli_documents::{fs_safe, verify_download, Document, DownloadBatch, SavedDocument};
 use pk_cli_secrets::{CredentialStore, OnePassword, OpArgs, Secret, SecretSourceArgs};
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
@@ -82,8 +82,17 @@ enum AuthCmd {
     /// Report credential and session state (auth-status/v1).
     Status(StatusArgs),
     /// Sign out; --forget also removes the profile's stored password and
-    /// settings, and the `kin mcp --http` bearer token.
+    /// settings, and the `kin mcp --http` bearer token. A running `kin mcp` of
+    /// the profile must be started again after it.
     Logout(LogoutArgs),
+    /// Remove every sign-in in kin's vault when the vault's key is lost and none
+    /// can be read (auth-reset/v1). Needs no --profile; asks first. With a key
+    /// that reads it refuses: `auth logout --forget` signs out of Kin too.
+    Reset {
+        /// Remove without asking.
+        #[arg(long)]
+        force: bool,
+    },
     /// Store the password without signing in (rotation / headless setup).
     SetCredential(SetCredentialArgs),
 }
@@ -456,7 +465,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     if valid {
                         let jar = http.jar.clone();
                         // Not if an `auth logout` took the session meanwhile.
-                        bundle::update(&creds, &c.slot, &c.account, |b| {
+                        bundle::write_back(&creds, &c.slot, &c.account, |b| {
                             if b.jar.is_some() {
                                 b.jar = Some(jar);
                             }
@@ -487,33 +496,31 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let account = account.unwrap_or_default();
             let sign_out = || session::sign_out(&creds, &p.slot, &account, args.forget, &end);
             let mut token_removed = None;
-            let remote = if args.forget {
+            let done = if args.forget {
                 // Only while the settings are those this command read: a sign-in
                 // another command stored meanwhile is not this command's to
                 // delete. This profile's alone: the others are other logins. The
                 // profile stays, empty; `kin profiles remove` drops the name.
-                let (remote, removed) =
-                    config::forget_login(store, &p.stored, &p.settings, || {
-                        let remote = sign_out()?;
-                        // So the next server to start cannot reuse it. A running
-                        // server read the token at its start and keeps it in
-                        // memory, and the variable is beyond this command: the
-                        // message says what those take.
-                        Ok((remote, keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?))
-                    })?;
+                let (done, removed) = config::forget_login(store, &p.stored, &p.settings, || {
+                    let done = sign_out()?;
+                    // So the next server to start cannot reuse it. A running
+                    // server read the token at its start and keeps it in
+                    // memory, and the variable is beyond this command: the
+                    // message says what those take.
+                    Ok((done, keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?))
+                })?;
                 token_removed = Some(removed);
-                remote
+                done
             } else {
                 sign_out()?
             };
+            let (said, warning) = session::sign_out_note(&done);
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
             if !cli.common.quiet {
                 eprintln!(
-                    "{}{}",
-                    if remote {
-                        "signed out of Kin"
-                    } else {
-                        "session cleared"
-                    },
+                    "{said}{}",
                     if args.forget {
                         "; this profile's password and settings removed"
                     } else {
@@ -522,8 +529,47 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 );
                 if let Some(removed) = token_removed {
                     eprintln!("{}", pk_cli_mcp::forget_note(BIN, removed));
+                    eprintln!(
+                        "a running `{BIN} mcp` of this profile, with or without --http, serves it no \
+                         more: sign in, then start it again"
+                    );
                 }
             }
+            Ok(())
+        }
+        AuthCmd::Reset { force } => {
+            if cli.profile.profile.is_some() {
+                return Err(CliError::Usage(format!(
+                    "`{BIN} auth reset` removes every profile's sign-in from the vault, so it takes \
+                     no --profile; `{BIN} --profile <NAME> auth logout --forget` is one profile's"
+                )));
+            }
+            let interactive = cli.common.interactive();
+            confirm::require_confirmable(*force, interactive, "removing every sign-in")?;
+            let cfg: Config = store.load()?;
+            let mut whose = Vec::new();
+            for name in cfg.profiles.names() {
+                if let Slot::Vault(_) = session::slot(&cfg.profiles, name)? {
+                    whose.push(name.to_string());
+                }
+            }
+            let whose = match whose.is_empty() {
+                true => "no profile of this config".to_string(),
+                false => format!("profiles: {}", whose.join(", ")),
+            };
+            let creds = Store::for_binary(BIN)?;
+            let question = format!(
+                "The vault's key is lost. Remove every sign-in kept in it ({whose})? Each needs a new \
+                 sign-in"
+            );
+            let ask = || confirm::confirm(*force, &question);
+            let removed = bundle::reset(&creds.vault, &RefreshLock::for_binary(BIN)?, ask)?;
+            output::emit(
+                cli.common.json,
+                "auth-reset",
+                serde_json::json!({ "removed": removed }),
+                |_| println!("removed {removed} sign-in(s) and the vault's lost key"),
+            );
             Ok(())
         }
         AuthCmd::SetCredential(args) => {
