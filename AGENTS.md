@@ -35,7 +35,8 @@ started without one is a usage error naming the flag and the profiles.
 - Settings live under `profiles.<name>` in the config. The top-level keys
   are what kin kept before profiles; only the profile that adopted that
   sign-in reads them, for a key its own settings leave unset, and the first
-  `config set`/`unset` on it moves them under it (`Config::update_settings`).
+  change to its settings (`config set`/`unset`, or `auth login --username`/
+  `--channel`) moves them under it (`Config::update_settings`).
 - A profile's bundle is `Slot::of(&profiles, &name, "bundle")`: the vault
   entry `<name>/bundle` (`~/.config/kin/vault/`, one keychain key for every
   profile), or, for the adopted profile, the keychain item it always used.
@@ -44,17 +45,22 @@ started without one is a usage error naming the flag and the profiles.
   after). A profile whose username changed never reads, sends or removes the
   old login's bundle (`bundle::load`, `bundle::update`); its first write
   replaces it.
-- The first write that drops the top-level settings copies the file to
-  `config.json.pre-profiles` (`config::update`), the way back to 0.2, which
-  reads only those keys. Forgetting or removing the adopted profile deletes
-  the copy: it names the same login.
+- `config.json.pre-profiles` is the file as 0.2 last wrote it, the way back
+  to 0.2, which reads only the top-level keys. The write that gives a file
+  with no `profiles` its first one replaces the copy (`config::update`), so a
+  second upgrade after a rollback keeps the newer state; a file this version
+  wrote never replaces one. Forgetting or removing the adopted profile
+  deletes the copy: it names the same login.
+- `auth logout --forget` on the adopted profile also ends the adoption: the
+  item is deleted and `legacy_credential` (the old login's email) dropped, so
+  its next sign-in is kept in the vault (`config::forget_login`).
 - `auth logout --forget` deletes the profile's vault entry, then the vault's
   key when no entry at all is left (`Store::forget`, `Vault::clear_if_empty`).
 - Every command a message prints carries `--profile`: the profile's name
   where it is known (`Ctx::command`), else `<NAME>`.
 - Every config write is a locked read-modify-write: `config::update` (the
-  forgetting ones in `config.rs` call `ConfigStore::update` themselves), or
-  `update_in` for the `profiles` command (`ProfileHost::update`). Never
+  forgetting ones in `config.rs` call `ConfigStore::update` themselves),
+  which the `profiles` command uses too (`ProfileHost::update`). Never
   `load`, then a keychain or network call, then `save`. Do that work first,
   then update, re-checking in the closure what it relied on
   (`config::forget_settings`). The lock is in `~/.config/kin/`, from `HOME`,

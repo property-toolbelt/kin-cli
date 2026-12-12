@@ -448,16 +448,17 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let mut token_removed = None;
             if args.forget {
                 // Signing out took a while: a sign-in another command stored
-                // meanwhile is not this command's to delete.
-                config::check_unchanged(&store.load()?, &p.name, &p.settings)?;
-                creds.forget(&p.slot)?;
-                // So the next server to start cannot reuse it. A running server read
-                // the token at its start and keeps it in memory, and the variable is
-                // beyond this command: the message says what those take.
-                token_removed = Some(keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?);
-                // This profile's settings only: the others are other logins. The
-                // profile stays, empty; `kin profiles remove` drops the name.
-                config::forget_settings(store, &p.name, &p.settings)?;
+                // meanwhile is not this command's to delete. This profile's
+                // settings only: the others are other logins. The profile
+                // stays, empty; `kin profiles remove` drops the name.
+                token_removed = Some(config::forget_login(store, &p.name, &p.settings, || {
+                    creds.forget(&p.slot)?;
+                    // So the next server to start cannot reuse it. A running
+                    // server read the token at its start and keeps it in memory,
+                    // and the variable is beyond this command: the message says
+                    // what those take.
+                    keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)
+                })?);
             }
             if !cli.common.quiet {
                 eprintln!(

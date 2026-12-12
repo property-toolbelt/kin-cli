@@ -19,8 +19,9 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 - Upgrading: run `kin profiles adopt <NAME>` once. The sign-in kept before profiles (the
   keychain item `piekstra.kin` / your login email) becomes profile `<NAME>` and stays where
   it is, so its Always Allow grant carries over and nothing asks again. It keeps reading the
-  top-level settings until you change one with `kin --profile <NAME> config set|unset`,
-  which moves them under the profile. Then pass `--profile <NAME>` everywhere `kin` is
+  top-level settings until you change one, with `kin --profile <NAME> config set|unset` or
+  `kin --profile <NAME> auth login --username|--channel`, which moves them under the
+  profile. Then pass `--profile <NAME>` everywhere `kin` is
   called: scripts, launchd agents, `claude mcp add kin -- kin mcp --profile <NAME>`.
 - A profile added since keeps its password and session in kin's vault
   (`~/.config/kin/vault/`, `<profile>/bundle`, one keychain key for every profile), so a
@@ -55,6 +56,8 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
   another command made to the same profile while they ran. Run them again to finish.
 - `auth logout --forget` clears a profile with no `username` too. On the adopted profile, it
   and `profiles remove` also delete `config.json.pre-profiles`, which names the same login.
+  After a forget, no trace of that login is left in the config, and the profile's next
+  sign-in is kept in the vault.
 - A `kin` command or `auth status --verify` that finishes after an `auth logout` no longer puts
   the session back.
 - `profiles add` says so when a sign-in from before profiles is still in no profile.
@@ -67,10 +70,12 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 
 A 0.3.0 config is not one 0.2.x can use: 0.2.x reads only the top-level settings, and
 0.3.0 moves the adopted profile's under it on the first change (`config set|unset`, or
-`auth login --username|--channel`). That write first copies the file as it was to
-`config.json.pre-profiles` beside it, once. To go back to 0.2.x, install it and restore
-that copy over `config.json`. (There is no copy once the adopted profile was forgotten or removed.) The adopted sign-in's keychain item never moved, so 0.2.x
-finds it. 0.2.x ignores the `profiles` table, so the vault-kept bundles of profiles added
+`auth login --username|--channel`). So the first `profiles adopt` or `profiles add` keeps the
+file as 0.2.x left it, as `config.json.pre-profiles` beside it. To go back to 0.2.x, install
+it and restore that copy over `config.json`. (There is no copy once the adopted profile was
+forgotten or removed.) The adopted sign-in's keychain item never moved, so 0.2.x finds it.
+Changing a setting with 0.2.x drops the `profiles` table: after upgrading again, run
+`kin profiles adopt <NAME>` again, which replaces the copy with the newer file. 0.2.x ignores the `profiles` table, so the vault-kept bundles of profiles added
 since are not reachable from it; they stay in `~/.config/kin/vault/` for 0.3.0.
 
 ## 0.2.1 — 2026-11-04

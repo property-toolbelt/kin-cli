@@ -15,11 +15,12 @@
   useless without the parked session); `--code -` reads it from stdin.
 - **The config holds no secret, but it names accounts**:
   `~/.config/kin/config.json` keeps each profile's login email, and its policy
-  number, gro profile and 1Password reference when set. On the first change
-  after `profiles adopt`, `kin` keeps one copy of the file as it was,
-  `config.json.pre-profiles`, for going back to 0.2. It names the adopted
-  login in the same way. Both are readable by you alone. `auth logout --forget`
-  and `profiles remove` of the adopted profile delete the copy.
+  number, gro profile and 1Password reference when set. On the first
+  `profiles adopt` or `profiles add`, `kin` keeps one copy of the file as 0.2
+  left it, `config.json.pre-profiles`, for going back to 0.2; upgrading again
+  after that replaces it. It names the adopted login in the same way. Both are
+  readable by you alone. `auth logout --forget` and `profiles remove` of the
+  adopted profile remove that login's email from the config and delete the copy.
 - **Logs and errors carry URL paths only.** Document downloads redirect to
   pre-signed S3 URLs whose query string is a working credential; `kin`
   never prints it and never sends the Kin session cookie to S3.

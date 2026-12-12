@@ -141,26 +141,36 @@ impl Config {
     }
 }
 
-/// The copy of the config kept before the first write that drops its
-/// top-level (pre-profiles) settings: `config.json.pre-profiles`.
+/// The copy of the config as kin 0.2 last wrote it: `config.json.pre-profiles`.
 pub const PRE_PROFILES_SUFFIX: &str = "pre-profiles";
 
-/// Change the config, for a write that keeps every login. One [`ConfigStore::update`], so `change`
-/// sees the file as it is now, under the config lock, and no concurrent writer
-/// is undone. Do keychain and network work before, never inside `change`.
+/// Change the config, for a write that keeps every login. One
+/// [`ConfigStore::update`], so `change` sees the file as it is now, under the
+/// config lock, and no concurrent writer is undone. Do keychain and network
+/// work before, never inside `change`.
 ///
-/// When the write drops the top-level settings kin kept before profiles (they
-/// move under the adopted profile), the file as it was is
-/// copied to `config.json.pre-profiles` first, once: kin 0.2 reads only those
-/// keys, so the copy is how to go back to it.
+/// Kin 0.2 reads only the top-level settings, so the copy at
+/// `config.json.pre-profiles` is how to go back to it. The write that gives a
+/// file its first profile replaces the copy with the file as it was: 0.2
+/// writes no `profiles`, so that file is 0.2's latest, also after a rollback
+/// and a second upgrade. A file with profiles is this version's and never
+/// replaces a copy; it is copied only where there is none and the write drops
+/// the top-level settings, which this version otherwise leaves as 0.2 did.
 pub fn update<R>(
     store: &ConfigStore,
     change: impl FnOnce(&mut Config) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
     store.update(|cfg: &mut Config| {
+        let from_before_profiles = cfg.profiles.is_empty();
         let had_top_level = !cfg.legacy.is_empty();
         let result = change(cfg)?;
-        if had_top_level && cfg.legacy.is_empty() {
+        let has_copy = pre_profiles_copy(store)?.exists();
+        let copy = if from_before_profiles {
+            !cfg.profiles.is_empty() && (had_top_level || has_copy)
+        } else {
+            had_top_level && cfg.legacy.is_empty() && !has_copy
+        };
+        if copy {
             // The file still holds what was loaded: it is written after this.
             keep_pre_profiles_copy(store)?;
         }
@@ -186,17 +196,17 @@ fn remove_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
     }
 }
 
-/// Copy the config file to `config.json.pre-profiles`, owner-only and whole or
-/// not at all, unless a copy is there.
+/// Make `config.json.pre-profiles` the config file as it is, owner-only and
+/// whole or not at all. With no config file there is nothing to keep, and a
+/// copy stays.
 fn keep_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
-    let path = store.path()?;
     let copy = pre_profiles_copy(store)?;
-    if copy.exists() {
-        return Ok(());
+    let failed = |e| CliError::Other(format!("keeping a copy at {}: {e}", copy.display()));
+    match std::fs::read(store.path()?) {
+        Ok(bytes) => private_file::write(&copy, &bytes, Replace::Always).map_err(failed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(failed(e)),
     }
-    std::fs::read(&path)
-        .and_then(|bytes| private_file::write(&copy, &bytes, Replace::Always))
-        .map_err(|e| CliError::Other(format!("keeping a copy at {}: {e}", copy.display())))
 }
 
 /// `auth login --username|--channel`: store what was given for `name`, and
@@ -245,24 +255,39 @@ pub fn check_unchanged(cfg: &Config, name: &ProfileName, read: &Settings) -> Res
     )))
 }
 
-/// `auth logout --forget`: clear `name`'s settings, once its password and
-/// session are gone, when they are still what the command read
-/// ([`check_unchanged`]). For the adopted profile the copy kept from before
-/// profiles goes too: it holds the same login.
-pub fn forget_settings(
+/// `auth logout --forget`: run `delete`, which removes `name`'s password and
+/// session, then clear its settings, both only while they are what the command
+/// read ([`check_unchanged`]). The settings go last, so a run that fails after
+/// `delete` finds the same profile when run again, and finishes.
+pub fn forget_login<R>(
+    store: &ConfigStore,
+    name: &ProfileName,
+    read: &Settings,
+    delete: impl FnOnce() -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    check_unchanged(&store.load()?, name, read)?;
+    let deleted = delete()?;
+    forget_settings(store, name, read)?;
+    Ok(deleted)
+}
+
+/// Make `name` an empty profile. The adopted one stops being that: its
+/// `legacy_credential` is the login's email and names the keychain item just
+/// deleted, so the next sign-in is kept in the vault like any other profile's.
+/// The copy from before profiles goes too: it holds the same login.
+fn forget_settings(
     store: &ConfigStore,
     name: &ProfileName,
     read: &Settings,
 ) -> Result<(), CliError> {
     store.update(|cfg: &mut Config| {
         check_unchanged(cfg, name, read)?;
-        cfg.update_settings(name, |s| {
-            *s = Settings::default();
-            Ok(())
-        })?;
         if cfg.profiles.legacy_credential(name).is_some() {
+            cfg.legacy = Settings::default();
             remove_pre_profiles_copy(store)?;
         }
+        cfg.profiles.remove(name);
+        cfg.profiles.add(name.clone());
         Ok(())
     })
 }
@@ -463,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_write_that_drops_the_top_level_keeps_a_copy() {
+    fn dropping_the_top_level_keeps_a_copy_where_there_is_none() {
         let before = serde_json::json!({
             "username": "old@example.com",
             "profiles": {"home": {"legacy_credential": "old@example.com"}, "work": {}}
@@ -620,7 +645,153 @@ mod tests {
                 assert!(!copy.exists());
                 let cfg: Config = store.load().unwrap();
                 assert!(cfg.legacy.is_empty());
+                if !remove {
+                    // `profiles remove` drops the entry itself after this.
+                    let file = std::fs::read_to_string(dir.join("config.json")).unwrap();
+                    assert!(!file.contains("old@example.com"), "{file}");
+                    assert!(cfg.profiles.contains(&name("home")));
+                    assert_eq!(cfg.profiles.legacy_owner(), None);
+                }
             }
+        }
+    }
+
+    /// A forget whose config write fails after the keychain item went: the
+    /// same command finishes it, and the next sign-in is kept in the vault.
+    #[cfg(unix)]
+    #[test]
+    fn a_forget_that_fails_after_deleting_the_item_completes_when_run_again() {
+        use crate::bundle::{self, BundleStore, MemVault};
+        use pk_cli_auth::profile::Slot;
+        use std::os::unix::fs::PermissionsExt;
+
+        const OLD: &str = "old@example.com";
+        const NEW: &str = "new@example.com";
+        let dir = on_disk(serde_json::json!({
+            "username": OLD,
+            "profiles": {"home": {"legacy_credential": OLD}}
+        }))
+        .1;
+        // The lock is elsewhere, so only the write itself fails.
+        let lock = dir.join("lock");
+        std::fs::create_dir(&lock).unwrap();
+        let store = ConfigStore::new("kin")
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(lock);
+        let home = name("home");
+        let slot = || crate::session::slot(&store.load::<Config>().unwrap().profiles, &home);
+        let creds = MemVault::default();
+        let sign_in = |account: &str| {
+            bundle::update(&creds, &slot(), account, |b| {
+                b.password = Some("dummy-password".into())
+            })
+            .unwrap();
+        };
+        let item = Slot::Keychain(OLD.into());
+        sign_in(OLD);
+        assert!(creds.load(&item).unwrap().is_some());
+
+        let forget = || {
+            let read = store.load::<Config>().unwrap().settings(&home).unwrap();
+            let at = slot();
+            forget_login(&store, &home, &read, || creds.delete(&at))
+        };
+        let writable = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        writable(0o500);
+        let failed = forget();
+        writable(0o700);
+        assert!(failed.is_err());
+        assert!(creds.load(&item).unwrap().is_none());
+
+        assert!(!forget().unwrap(), "the item was gone already");
+        let file = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!file.contains(OLD), "{file}");
+
+        store_login(&store, &home, Some(NEW), None).unwrap();
+        sign_in(NEW);
+        assert!(creds
+            .load(&Slot::Vault("home/bundle".into()))
+            .unwrap()
+            .is_some());
+        for email in [OLD, NEW] {
+            assert!(creds.load(&Slot::Keychain(email.into())).unwrap().is_none());
+        }
+    }
+
+    /// Upgrade, go back to 0.2 with the copy, change a setting there, upgrade
+    /// again: the copy is 0.2's newer file, from the first write on, and no
+    /// file this version wrote replaces it.
+    #[test]
+    fn a_second_upgrade_replaces_the_copy() {
+        let (store, dir) = on_disk(serde_json::json!({}));
+        let (path, copy) = (
+            dir.join("config.json"),
+            dir.join("config.json.pre-profiles"),
+        );
+        let adopt = || {
+            update(&store, |cfg| {
+                cfg.profiles.adopt_legacy(name("home"), "old@example.com")
+            })
+        };
+        let change = |policy: &str| {
+            update(&store, |cfg| {
+                cfg.update_settings(&name("home"), |s| s.set("policy", policy))
+            })
+            .unwrap();
+        };
+        let read = |path| std::fs::read_to_string(path).unwrap();
+
+        for (policy, rolled_back) in [("KIN-1", false), ("KIN-2", true)] {
+            if rolled_back {
+                std::fs::copy(&copy, &path).unwrap();
+            }
+            // As 0.2 writes it: its own keys, at the top level.
+            let old = format!(r#"{{"username": "old@example.com", "policy": "{policy}"}}"#);
+            std::fs::write(&path, &old).unwrap();
+
+            // A refused change leaves both files, and can be run again.
+            let before = copy.exists().then(|| read(&copy));
+            let refused: Result<(), _> = update(&store, |cfg| {
+                cfg.profiles.add(name("home"));
+                Err(CliError::Other("no".into()))
+            });
+            assert!(refused.is_err());
+            assert_eq!(copy.exists().then(|| read(&copy)), before);
+
+            adopt().unwrap();
+            assert_eq!(read(&copy), old);
+            change("KIN-8");
+            change("KIN-9");
+            assert_eq!(read(&copy), old);
+        }
+        assert!(!read(&path).contains("KIN-2"));
+
+        // Signed out of with 0.2 as well: the copy no longer names the login.
+        std::fs::write(&path, "{}").unwrap();
+        update(&store, |cfg| Ok(cfg.profiles.add(name("work")))).unwrap();
+        assert_eq!(read(&copy), "{}");
+    }
+
+    /// The config write failing after the copy was made: the copy is still
+    /// 0.2's file, and stays so when the change is run again.
+    #[test]
+    fn a_write_that_fails_after_the_copy_can_be_run_again() {
+        let old = serde_json::json!({"username": "old@example.com"});
+        let (store, dir) = on_disk(old.clone());
+        let copy = dir.join("config.json.pre-profiles");
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap()
+        };
+        // The copy a failed write left, from the same file.
+        keep_pre_profiles_copy(&store).unwrap();
+        for _ in 0..2 {
+            update(&store, |cfg| {
+                cfg.profiles.adopt_legacy(name("home"), "old@example.com")
+            })
+            .unwrap();
+            assert_eq!(read(), old);
         }
     }
 

@@ -10,13 +10,13 @@
 //! with it.
 
 use pk_cli_auth::vault::{KeyStore, ProfileMove, Vault};
-use pk_cli_config::profile::command::{update_in, Change, ProfileHost};
+use pk_cli_config::profile::command::{Change, ProfileHost};
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_cli_secrets::QuietRead;
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::session::BIN;
 
 /// The `profiles` command's view of kin.
@@ -60,9 +60,10 @@ impl ProfileHost for Host<'_> {
     }
 
     /// The profiles are in the config file other commands write too, so every
-    /// change is the store's locked read-modify-write.
+    /// change is the store's locked read-modify-write, and the first one
+    /// keeps the copy that goes back to kin 0.2 ([`config::update`]).
     fn update(&self, change: Change<'_>) -> Result<(), CliError> {
-        update_in(self.config, |cfg: &mut Config| &mut cfg.profiles, change)
+        config::update(self.config, |cfg| change(&mut cfg.profiles))
     }
 
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
@@ -83,7 +84,7 @@ impl ProfileHost for Host<'_> {
                 self.keychain.delete(account)?;
                 // The top-level settings were that sign-in's; no profile
                 // reads them once it is gone.
-                crate::config::forget_pre_profiles(self.config, name, account)?;
+                config::forget_pre_profiles(self.config, name, account)?;
             }
             None => {
                 let moved = self.vault.remove_profile(name.as_str())?;
@@ -243,6 +244,9 @@ mod tests {
         let s = cfg.settings(&home).unwrap();
         assert_eq!(s.username.as_deref(), Some(OLD));
         assert_eq!(s.mailbox.as_deref(), Some("gro:home"));
+        // The file as kin 0.2 left it is kept beside this one.
+        let copy = std::fs::read_to_string(w.root.join("config.json.pre-profiles")).unwrap();
+        assert!(copy.contains(OLD) && !copy.contains("profiles"), "{copy}");
         // Again: unchanged, not a second profile.
         w.run(ProfilesCommand::Adopt {
             name: "home".into(),
