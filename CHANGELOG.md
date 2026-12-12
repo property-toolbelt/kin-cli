@@ -64,7 +64,9 @@ adopted profile: that deletes the sign-in from before profiles. If it was adopte
 renaming does not help either, so edit `~/.config/kin/config.json` by hand, last and with no `kin`
 running. In `profiles`:
 
-1. Delete the `storage_name` line of the adopted profile, and keep its `legacy_credential`.
+1. Delete the `storage_name` line of the adopted profile, and keep its `legacy_credential`. When
+   `storage_name` was the last line of its entry, also delete the comma that then ends the line
+   before it: JSON allows none before a `}`.
 2. When no entry has a `storage_name` any more, delete the first entry, whose key is `this file was
    written by a newer version of this program; …`. 0.3.0 refuses the file until then.
 
