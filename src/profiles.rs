@@ -34,9 +34,10 @@ impl Host<'_> {
     fn note(&self, moved: &ProfileMove) {
         if moved.unreadable > 0 && !self.quiet {
             eprintln!(
-                "{} file(s) in kin's vault do not decrypt and were left as they are; \
-                 they belong to no profile kin can name",
-                moved.unreadable
+                "{} file(s) in kin's vault ({}) do not decrypt and were left as they are; kin \
+                 cannot tell whose they are, so remove them there if you do not need them",
+                moved.unreadable,
+                self.vault.dir().display()
             );
         }
     }

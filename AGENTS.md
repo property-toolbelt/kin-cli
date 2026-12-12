@@ -3,7 +3,7 @@
 `kin` is a read-only CLI for the Kin Insurance customer portal
 (`app.kin.com`): policies, coverages and deductibles, documents, payments.
 It conforms to the piekstra-cli/1 spec and is built on the `pk-cli-*` crates
-from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.50.0**.
+from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.51.0**.
 
 ## Layout
 
@@ -48,6 +48,8 @@ started without one is a usage error naming the flag and the profiles.
   `config.json.pre-profiles` (`config::update`), the way back to 0.2, which
   reads only those keys. Forgetting or removing the adopted profile deletes
   the copy: it names the same login.
+- `auth logout --forget` deletes the profile's vault entry, then the vault's
+  key when no entry at all is left (`Store::forget`, `Vault::clear_if_empty`).
 - Every command a message prints carries `--profile`: the profile's name
   where it is known (`Ctx::command`), else `<NAME>`.
 - Every config write is a locked read-modify-write: `config::update` (the

@@ -169,7 +169,8 @@ fn with_no_profile_configured_the_error_names_profiles_add() {
             .args(*args)
             .assert()
             .code(2)
-            .stderr(predicate::str::contains("kin profiles add <NAME>"));
+            .stderr(predicate::str::contains("kin profiles add <NAME>"))
+            .stderr(predicate::str::contains("kin profiles adopt <NAME>"));
     }
 }
 

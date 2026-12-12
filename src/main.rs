@@ -450,7 +450,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 // Signing out took a while: a sign-in another command stored
                 // meanwhile is not this command's to delete.
                 config::check_unchanged(&store.load()?, &p.name, &p.settings)?;
-                creds.delete(&p.slot)?;
+                creds.forget(&p.slot)?;
                 // So the next server to start cannot reuse it. A running server read
                 // the token at its start and keeps it in memory, and the variable is
                 // beyond this command: the message says what those take.

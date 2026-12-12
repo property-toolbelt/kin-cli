@@ -115,6 +115,17 @@ impl Store {
             vault: Vault::for_binary(bin)?,
         })
     }
+
+    /// `auth logout --forget`: delete the bundle in `slot`, and the vault's key
+    /// with the last entry. An entry no profile names (an unfinished rename's)
+    /// still needs the key, so the vault itself decides, under its lock.
+    pub fn forget(&self, slot: &Slot) -> Result<(), CliError> {
+        slot.delete(&self.keychain, &self.vault)?;
+        if matches!(slot, Slot::Vault(_)) {
+            self.vault.clear_if_empty()?;
+        }
+        Ok(())
+    }
 }
 
 impl BundleStore for Store {
@@ -397,6 +408,38 @@ mod tests {
             ..Bundle::default()
         };
         assert!(old.belongs_to(&Slot::Keychain("Pat@example.com".into()), "pat@example.com"));
+    }
+
+    /// The vault's key outlives a forgotten profile while any entry is left, one
+    /// no profile names included, and goes with the last.
+    #[test]
+    fn forgetting_the_last_entry_removes_the_vaults_key() {
+        use pk_cli_auth::vault::{KeyStore, MemoryKeys, KEY_ACCOUNT};
+        let dir = std::env::temp_dir().join(format!("kin-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = std::sync::Arc::new(MemoryKeys::new());
+        let store = Store {
+            // Never reached: both slots are the vault's.
+            keychain: CredentialStore::new("piekstra.kin.forget-test"),
+            vault: Vault::new(keys.clone(), &dir),
+        };
+        let work = Slot::Vault("work/bundle".into());
+        let stray = Slot::Vault("half-renamed/bundle".into());
+        for slot in [&work, &stray] {
+            update(&store, slot, "pat@example.com", |b| {
+                b.password = Some("dummy-password".into())
+            })
+            .unwrap();
+        }
+        store.forget(&work).unwrap();
+        assert!(store.load(&work).unwrap().is_none());
+        assert!(store.load(&stray).unwrap().is_some());
+        assert!(keys.get(KEY_ACCOUNT).unwrap().is_some());
+
+        store.forget(&stray).unwrap();
+        assert!(keys.get(KEY_ACCOUNT).unwrap().is_none());
+        // Run again after a failure, it has nothing left to do.
+        store.forget(&stray).unwrap();
     }
 
     #[test]

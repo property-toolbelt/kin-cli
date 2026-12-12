@@ -58,7 +58,10 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 - A `kin` command or `auth status --verify` that finishes after an `auth logout` no longer puts
   the session back.
 - `profiles add` says so when a sign-in from before profiles is still in no profile.
-- cli-common v0.50.0, up from v0.29.0.
+- `auth logout --forget` also removes the vault's keychain key once no profile's entry is left.
+- With no profile yet, the error for a missing `--profile` names `kin profiles adopt <NAME>`
+  beside `kin profiles add <NAME>`.
+- cli-common v0.51.0, up from v0.29.0.
 
 ### Rolling back
 
