@@ -23,6 +23,7 @@ use pk_cli_core::CliError;
 use pk_cli_secrets::{CredentialStore, KeychainRead, Secret};
 use serde::{Deserialize, Serialize};
 
+use crate::config::normalize_email;
 use crate::jar::Jar;
 
 /// A profile's bundle.
@@ -62,11 +63,15 @@ impl Bundle {
         self.jar.as_ref().is_some_and(Jar::has_session)
     }
 
-    /// Whether this bundle, kept in `slot`, is login `account`'s.
+    /// Whether this bundle, kept in `slot`, is login `account`'s. Emails are
+    /// compared normalized (`config::normalize_email`), so a bundle stored
+    /// under another case of the same email, before or since normalizing, is
+    /// still that login's. The keychain item's own name is never changed.
     pub fn belongs_to(&self, slot: &Slot, account: &str) -> bool {
+        let same = |a: &str| normalize_email(a) == normalize_email(account);
         match (&self.account, slot) {
-            (Some(owner), _) => owner == account,
-            (None, Slot::Keychain(item)) => item == account,
+            (Some(owner), _) => same(owner),
+            (None, Slot::Keychain(item)) => same(item),
             (None, Slot::Vault(_)) => false,
         }
     }
@@ -183,7 +188,7 @@ pub fn update(
         }
         Ok(())
     } else {
-        bundle.account = Some(account.to_string());
+        bundle.account = Some(normalize_email(account));
         store.save(slot, &bundle)
     }
 }
@@ -349,6 +354,49 @@ mod tests {
         assert!(b.belongs_to(&item, "old@example.com"));
         assert!(!b.belongs_to(&item, "new@example.com"));
         assert!(!b.belongs_to(&Slot::Vault("work/bundle".into()), "old@example.com"));
+    }
+
+    /// A username that differs only in case is the same login: its password and
+    /// session are kept, and a write stores the email normalized.
+    #[test]
+    fn a_case_only_change_keeps_the_bundle() {
+        let vault = MemVault::default();
+        let at = Slot::Vault("work/bundle".into());
+        update(&vault, &at, "pat@example.com", |b| {
+            b.password = Some("dummy-password".into())
+        })
+        .unwrap();
+        let b = load(&vault, &at, " PAT@example.com").unwrap().unwrap();
+        assert_eq!(b.password.as_deref(), Some("dummy-password"));
+        update(&vault, &at, "PAT@example.com", |b| b.jar = None).unwrap();
+        assert_eq!(
+            vault.load(&at).unwrap().unwrap().account.as_deref(),
+            Some("pat@example.com")
+        );
+    }
+
+    /// A bundle stored before emails were normalized, in mixed case, still
+    /// matches; so does a pre-profiles item named in mixed case.
+    #[test]
+    fn a_mixed_case_bundle_from_before_still_matches() {
+        let vault = MemVault::default();
+        let at = Slot::Vault("work/bundle".into());
+        vault
+            .save(
+                &at,
+                &Bundle {
+                    account: Some("Pat@example.com".into()),
+                    password: Some("dummy-password".into()),
+                    ..Bundle::default()
+                },
+            )
+            .unwrap();
+        assert!(load(&vault, &at, "pat@example.com").unwrap().is_some());
+        let old = Bundle {
+            password: Some("x".into()),
+            ..Bundle::default()
+        };
+        assert!(old.belongs_to(&Slot::Keychain("Pat@example.com".into()), "pat@example.com"));
     }
 
     #[test]

@@ -219,6 +219,13 @@ pub fn parse_mailbox(v: &str) -> Result<MailboxSetting, CliError> {
     }
 }
 
+/// A login email as kin keeps and compares it: trimmed and lowercased, since
+/// Kin's logins (like email addresses in practice) do not depend on case.
+pub fn normalize_email(v: &str) -> String {
+    v.trim().to_lowercase()
+}
+
+/// A login email, checked and normalized (`normalize_email`).
 pub fn validate_email(v: &str) -> Result<String, CliError> {
     let v = v.trim();
     let ok = v.len() <= 254
@@ -226,7 +233,7 @@ pub fn validate_email(v: &str) -> Result<String, CliError> {
             .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
         && !v.chars().any(|c| c.is_whitespace() || c.is_control());
     if ok {
-        Ok(v.to_string())
+        Ok(normalize_email(v))
     } else {
         Err(CliError::Usage(format!("`{v}` is not an email address")))
     }
@@ -350,6 +357,10 @@ mod tests {
         assert!(validate_channel("email").is_ok());
         assert!(validate_channel("sms").is_err());
         assert!(validate_email("pat@example.com").is_ok());
+        assert_eq!(
+            validate_email("  PAT@example.com ").unwrap(),
+            "pat@example.com"
+        );
         for bad in [
             "pat",
             "pat@",

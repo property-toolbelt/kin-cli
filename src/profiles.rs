@@ -132,6 +132,8 @@ mod tests {
     }
 
     struct World {
+        /// The config's directory; the vault is `vault/` under it.
+        root: PathBuf,
         config: ConfigStore,
         keychain: MemoryKeys,
         vault: Vault,
@@ -143,6 +145,7 @@ mod tests {
             let path = root.join("config.json");
             std::fs::write(&path, config.to_string()).unwrap();
             World {
+                root: root.clone(),
                 config: ConfigStore::new(BIN).with_override(Some(path)),
                 keychain: MemoryKeys::new(),
                 vault: Vault::new(MemoryKeys::new(), root.join("vault")),
@@ -165,6 +168,14 @@ mod tests {
                 ..CommonArgs::default()
             };
             run(&cmd, &self.host(), &common)
+        }
+
+        /// Make config writes fail (the directory read-only) or work again.
+        /// The vault's own directory is apart and stays writable.
+        fn config_writable(&self, writable: bool) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if writable { 0o700 } else { 0o500 };
+            std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(mode)).unwrap();
         }
 
         fn cfg(&self) -> Config {
@@ -280,5 +291,70 @@ mod tests {
         assert!(w.names().is_empty());
         assert!(w.keychain.get(OLD).unwrap().is_none());
         assert!(w.cfg().legacy.is_empty());
+    }
+
+    /// A rename whose config write fails after the vault entries moved: the
+    /// profile keeps its old name, and running the same rename again finishes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_that_fails_after_moving_the_entries_completes_when_run_again() {
+        let w = World::new(serde_json::json!({}));
+        w.run(add("work")).unwrap();
+        w.vault.put("work/bundle", &Secret::new("{}")).unwrap();
+        let rename = || ProfilesCommand::Rename {
+            from: "work".into(),
+            to: "office".into(),
+        };
+        w.config_writable(false);
+        let failed = w.run(rename());
+        w.config_writable(true);
+        assert!(failed.is_err());
+        assert_eq!(w.names(), ["work"]);
+        assert!(w.vault.contains("office/bundle").unwrap());
+
+        w.run(rename()).unwrap();
+        assert_eq!(w.names(), ["office"]);
+        assert!(w.vault.contains("office/bundle").unwrap());
+        assert!(!w.vault.contains("work/bundle").unwrap());
+    }
+
+    /// Removing the adopted profile, with the config write failing after its
+    /// keychain item went: running the same remove again finishes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_remove_that_fails_after_deleting_the_item_completes_when_run_again() {
+        let w = World::new(serde_json::json!({"username": OLD, "policy": "KIN-1"}));
+        w.keychain.set(OLD, &Secret::new("{}")).unwrap();
+        w.run(ProfilesCommand::Adopt {
+            name: "home".into(),
+        })
+        .unwrap();
+        let remove = || ProfilesCommand::Remove {
+            name: "home".into(),
+            force: true,
+        };
+        w.config_writable(false);
+        let failed = w.run(remove());
+        w.config_writable(true);
+        assert!(failed.is_err());
+        assert!(w.keychain.get(OLD).unwrap().is_none());
+        assert_eq!(w.names(), ["home"]);
+
+        w.run(remove()).unwrap();
+        assert!(w.names().is_empty());
+        assert!(w.cfg().legacy.is_empty());
+    }
+
+    /// Removing a profile whose entries are already gone succeeds.
+    #[test]
+    fn removing_a_profile_with_nothing_left_succeeds() {
+        let w = World::new(serde_json::json!({}));
+        w.run(add("work")).unwrap();
+        w.run(ProfilesCommand::Remove {
+            name: "work".into(),
+            force: true,
+        })
+        .unwrap();
+        assert!(w.names().is_empty());
     }
 }

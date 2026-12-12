@@ -29,12 +29,8 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
   schema: with `--profile <NAME>` it is `profile-settings/v1` (`profile`, and that profile's
   `settings`); without, `config-file/v1` (the whole file). Its `--json` was untagged and
   flat before, so a script reading `.username` reads `.settings.username` with `--profile`.
-- A 0.3.0 config is not one 0.2.x can use: 0.2.x reads only the top-level settings, and
-  0.3.0 moves the adopted profile's under it on the first change (`config set|unset`, or
-  `auth login --username|--channel`). That write first copies the file as it was to
-  `config.json.pre-profiles` beside it. To go back to 0.2.x, restore that copy; 0.2.x
-  ignores the `profiles` table, so the vault-kept bundles of profiles added since are
-  not reachable from it.
+- Login emails are kept and compared trimmed and lowercased, so a `username` that differs
+  only in case is the same login; a bundle stored in mixed case still matches.
 - A password and session belong to the login email they were stored for. Changing a
   profile's `username` (`auth login --username`, `config set username`) no longer sends
   the old login's password or replays its session: the next sign-in asks for the new
@@ -52,6 +48,16 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 - Messages that name a command (`auth login --code`, sign in again) name it with the
   profile: `kin --profile <NAME> auth login …`.
 - cli-common v0.49.0, up from v0.29.0.
+
+### Rolling back
+
+A 0.3.0 config is not one 0.2.x can use: 0.2.x reads only the top-level settings, and
+0.3.0 moves the adopted profile's under it on the first change (`config set|unset`, or
+`auth login --username|--channel`). That write first copies the file as it was to
+`config.json.pre-profiles` beside it, once. To go back to 0.2.x, install it and restore
+that copy over `config.json`. The adopted sign-in's keychain item never moved, so 0.2.x
+finds it. 0.2.x ignores the `profiles` table, so the vault-kept bundles of profiles added
+since are not reachable from it; they stay in `~/.config/kin/vault/` for 0.3.0.
 
 ## 0.2.1 — 2026-11-04
 
