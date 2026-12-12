@@ -7,10 +7,10 @@
 //! The server reads the stored session and nothing else. It never signs in: a login
 //! spends a one-time code, may read the mailbox, and repeated ones may lock the
 //! account, so a lapsed session is an auth error naming `kin --profile <NAME> auth login`. `Portal`
-//! would sign in again, and it writes the keychain, so it is not used here. The one
-//! keychain item also holds the password; it is dropped unread. Kin rotates the
+//! would sign in again, and it writes the stored bundle, so it is not used here. The
+//! bundle also holds the password; it is dropped unread. Kin rotates the
 //! session cookie, so the server keeps the newest jar in memory for as long as the
-//! keychain still holds the jar it came from, and a new sign-in takes effect at once.
+//! bundle still holds the jar it came from, and a new sign-in takes effect at once.
 //! Only `kin` commands advance the stored jar. A stdio client starts a new server for
 //! each launch or session, and every new server starts from that stored jar, so once it
 //! is past Kin's idle limit (not yet measured) the first call of a session is an auth
@@ -28,6 +28,10 @@
 //! server started without one is a usage error naming the flag and the
 //! profiles that exist, before the keychain is read.
 //!
+//! Nobody may be watching a server, so its keychain reads are bounded and one vault
+//! serves every call (`Store::for_server`): a dialog left open is an error that says
+//! so, never a call that hangs, nor one more dialog per call.
+//!
 //! A policy number becomes a path only after the portal's own list has named it, so
 //! no argument can reach another customer's policy or any other page; `pick_policy`
 //! in `main.rs` trusts a `KIN-` number and is not used here. Document links work
@@ -39,7 +43,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use pk_cli_auth::profile::Slot;
 use pk_cli_config::profile::{self, ProfileName};
 use pk_cli_config::ConfigStore;
-use pk_cli_core::{resolve, CliError};
+use pk_cli_core::{resolve, CliError, Reason};
 use pk_cli_mcp::{
     parse_args, ErrorKind, ListArgs, Page, PageRequest, Server, ToolDef, ToolError, ToolOutput,
     Toolset,
@@ -49,7 +53,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bundle::{BundleStore, Store};
+use crate::bundle::{self, BundleStore, Store};
 use crate::client::{Http, BASE};
 use crate::config::{Config, Settings};
 use crate::dto;
@@ -66,7 +70,7 @@ pub fn tools(profile: Option<String>) -> Result<KinTools<LivePortal<Store>>, Cli
     let shown = profile.clone();
     Ok(KinTools::new(LivePortal::new(
         BASE,
-        Store::for_binary(BIN)?,
+        Store::for_server(BIN)?,
         ConfigStore::new(BIN),
         profile,
     ))
@@ -96,7 +100,7 @@ pub struct LivePortal<V> {
 }
 
 /// The newest jar Kin issued, and the stored one it replaced. It is memory only,
-/// since a tool does not write the keychain. A new sign-in changes the stored jar,
+/// since a tool does not write the stored bundle. A new sign-in changes the stored jar,
 /// which retires this.
 #[derive(Default)]
 struct Rotated(Option<Held>);
@@ -206,14 +210,7 @@ impl<V: BundleStore> Reads for LivePortal<V> {
         let stored = self
             .vault
             .load(&slot)
-            // A decode error names the login email and may quote the item, which holds
-            // the password. The user's terminal can show it.
-            .map_err(|_| {
-                CliError::Other(format!(
-                    "the stored {BIN} session could not be read: ask the user to run `{BIN} \
-                     --profile {name} auth status` in a terminal"
-                ))
-            })?
+            .map_err(|e| unread(&e, &name))?
             // Another login's bundle (the profile's username changed) is no session.
             .filter(|bundle| bundle.belongs_to(&slot, &account))
             .and_then(|bundle| bundle.jar)
@@ -241,6 +238,33 @@ impl<V: BundleStore> Reads for LivePortal<V> {
             Ok(cfg) => self.chosen(&cfg).map(|_| ()),
             Err(_) => Ok(()),
         }
+    }
+}
+
+/// Why `name`'s stored session was not read, for a model: the detail can name the
+/// login email or quote the item, which holds the password, so it stays in the
+/// user's terminal.
+fn unread(e: &CliError, name: &ProfileName) -> CliError {
+    let command = format!("{BIN} --profile {name}");
+    match e.reason() {
+        // A dialog is open or was denied: no new sign-in helps.
+        Some(Reason::CredentialUnreadable) => CliError::Other(
+            "the keychain has not let this server read the stored session: ask the user to \
+             answer its dialog on this server's computer with Always Allow, then call again"
+                .into(),
+        ),
+        Some(Reason::KeychainUnreachable) => {
+            CliError::Upstream("the OS keychain cannot be reached".into())
+                .because(Reason::KeychainUnreachable)
+        }
+        Some(r) if r == bundle::UNREADABLE => CliError::Other(format!(
+            "the stored {BIN} session is damaged: ask the user to run `{command} auth login` in \
+             a terminal, which replaces it"
+        )),
+        _ => CliError::Other(format!(
+            "the stored {BIN} session could not be read: ask the user to run `{command} auth \
+             status` in a terminal"
+        )),
     }
 }
 
@@ -498,7 +522,7 @@ struct DocumentArgs {
 /// One document, without its link.
 #[derive(Debug, Serialize, JsonSchema)]
 struct DocumentItem {
-    /// What `kin documents download` takes.
+    /// What `kin --profile <NAME> documents download` takes.
     id: String,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]

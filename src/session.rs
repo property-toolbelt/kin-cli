@@ -10,7 +10,7 @@ use pk_cli_auth::otp::{CodeShape, GroMailbox, MailQuery, OtpCode, OtpLogin};
 use pk_cli_auth::profile::Slot;
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_core::CliError;
-use pk_cli_secrets::{Secret, SecretResolver, SecretSpec};
+use pk_cli_secrets::{Secret, SecretResolver, SecretSpec, SourceKind};
 
 use crate::bundle::{self, BundleStore, ParkedView, PasswordView};
 use crate::client::{path_of, Http, KinLogin, Page};
@@ -78,7 +78,7 @@ pub fn account(
         })
 }
 
-/// The password from the configured sources: `KIN_PASSWORD`, the keychain
+/// The password from the configured sources: `KIN_PASSWORD`, the profile's
 /// bundle, then 1Password (`op_ref`), in `secret_sources` order.
 pub fn resolve_password(ctx: &Ctx) -> Result<Option<Secret>, CliError> {
     let spec = SecretSpec::new(&ctx.account)
@@ -93,7 +93,13 @@ pub fn resolve_password(ctx: &Ctx) -> Result<Option<Secret>, CliError> {
         .resolve(&spec)?
         .map(|r| {
             if ctx.verbose {
-                eprintln!("password from {}", r.source);
+                // The resolver calls the stored bundle `keychain`, wherever it is.
+                match (r.source, &ctx.slot) {
+                    (SourceKind::Keychain, Slot::Vault(_)) => {
+                        eprintln!("password from kin's vault")
+                    }
+                    (source, _) => eprintln!("password from {source}"),
+                }
             }
             r.secret
         }))

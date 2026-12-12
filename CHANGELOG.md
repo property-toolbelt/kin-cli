@@ -23,6 +23,16 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
   `kin --profile <NAME> auth login --username|--channel`, which moves them under the
   profile. Then pass `--profile <NAME>` everywhere `kin` is
   called: scripts, launchd agents, `claude mcp add kin -- kin mcp --profile <NAME>`.
+- Upgrading a `kin mcp --http` launchd agent: without `--profile` it still starts, and
+  answers every call with a usage error. In
+  `~/Library/LaunchAgents/com.piekstra.kin-mcp-http.plist`, add `<string>--profile</string>`
+  and `<string><NAME></string>` to the end of `ProgramArguments`, then load the edited file
+  (`launchctl kickstart` alone restarts the old arguments):
+
+  ```sh
+  launchctl bootout gui/$(id -u)/com.piekstra.kin-mcp-http
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.piekstra.kin-mcp-http.plist
+  ```
 - A profile added since keeps its password and session in kin's vault
   (`~/.config/kin/vault/`, `<profile>/bundle`, one keychain key for every profile), so a
   second login adds no keychain item.
@@ -46,6 +56,13 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
   without one still lists its tools, and answers every call with a usage error naming the
   flag and the profiles. The Claude Desktop extension asks for the profile's name and passes
   it on.
+- A `kin mcp` server waits at most 20 seconds for the keychain. A call made while a keychain
+  dialog is open fails, saying to answer it, and raises no second one.
+- `auth login` and `auth set-credential --overwrite` replace a stored sign-in that is damaged
+  (a vault entry that does not decrypt), and `auth logout --forget` removes one. Before, each
+  stopped on reading it. The error for one names the command that mends it.
+- `--from-env` refuses a value that names no environment variable without printing it, in case
+  it was the password.
 - Messages that name a command (`auth login --code`, sign in again) name it with the
   profile: `kin --profile <NAME> auth login …`.
 - Two `kin` commands that change the config at once both take effect: each change is a locked

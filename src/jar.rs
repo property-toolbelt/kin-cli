@@ -4,7 +4,7 @@
 //! has to outlive it: `auth login` parks a login waiting for its one-time
 //! code, `auth login --code` finishes it in a later run, and every read
 //! replays the stored session. So the jar is a plain map that serializes into
-//! the keychain bundle.
+//! the profile's bundle.
 //!
 //! The portal is one host and one session cookie (`_bright-policy_session`,
 //! re-issued on every response), so this is deliberately not RFC 6265: no

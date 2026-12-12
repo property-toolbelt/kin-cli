@@ -75,7 +75,7 @@ Login is password plus a one-time code (email or text). The flow is
 `pk_cli_auth::otp::OtpLogin`; `KinLogin` supplies the two provider steps.
 
 - The password resolves through `SecretResolver`: `KIN_PASSWORD`, then the
-  keychain bundle, then 1Password (`op_ref`), in `secret_sources` order.
+  profile's bundle, then 1Password (`op_ref`), in `secret_sources` order.
   `auth login` stores the password it used in the bundle, so later
   re-logins need no 1Password approval.
 - With `mailbox` set to `gro:<gro profile>`, the emailed code is read
@@ -108,6 +108,13 @@ keeps that to one item however many profiles there are. Every
   stderr. Exit codes: 0 ok, 1 other, 2 usage, 3 auth, 4 not
   found, 5 upstream or the config lock held for 10 s, 6 unconfirmed.
 - Arguments are validated before the keychain or the network is touched.
+- A stored bundle that does not read is `bundle::UNREADABLE`: a sign-in
+  replaces it (`bundle::store_password`), `auth logout --forget` removes it,
+  nothing else writes over it, and `bundle::with_commands` names the way out.
+- `kin mcp` opens its bundles with `Store::for_server`, whose keychain reads
+  are bounded; every other command with `Store::for_binary`.
+- A flag that takes a variable's name never prints a value that names none
+  (`check_from_env`): it may be the secret.
 - Secrets never go on argv, into a log, or into an error. Errors and
   `--verbose` lines carry URL paths only (`client::path_of`): a document
   link's query is a pre-signed credential.

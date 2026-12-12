@@ -14,7 +14,7 @@ use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{output, resolve, CliError, CommonArgs, Paged, RangeArgs};
 use pk_cli_documents::{fs_safe, verify_download, Document, DownloadBatch, SavedDocument};
-use pk_cli_secrets::{CredentialStore, OnePassword, OpArgs, Secret};
+use pk_cli_secrets::{CredentialStore, OnePassword, OpArgs, Secret, SecretSourceArgs};
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
 
 use kin::bundle::{self, BundleStore, Store};
@@ -192,7 +192,10 @@ enum PaymentsCmd {
 
 fn main() {
     let cli = Cli::parse();
-    if let Err(e) = run(&cli) {
+    // A sign-in that can no longer be read names this profile's way out.
+    let shown = cli.profile.profile.as_deref().unwrap_or("<NAME>");
+    let command = format!("{BIN} --profile {shown}");
+    if let Err(e) = run(&cli).map_err(|e| bundle::with_commands(e, &command)) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
 }
@@ -317,6 +320,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
         AuthCmd::Login(args) => {
             // Everything that can be refused is checked before the keychain.
             let code = args.code.resolve()?;
+            check_from_env(&args.login.source)?;
             let username = args
                 .username
                 .as_deref()
@@ -359,7 +363,9 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
 
             // Only this login's: a profile whose username changed does not
             // send the old login's password.
-            let stored = bundle::load(&creds, &c.slot, &c.account)?.and_then(|b| b.password);
+            // A bundle that does not read is replaced.
+            let stored = bundle::readable(bundle::load(&creds, &c.slot, &c.account))?
+                .and_then(|b| b.password);
             let explicit = args.login.source.stdin
                 || args.login.source.from_env.is_some()
                 || args.op.op.is_some();
@@ -377,7 +383,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                             .source
                             .read_with_op(&op, &OnePassword::new(), prompt)?;
                     let keep = secret.expose().to_string();
-                    bundle::update(&creds, &c.slot, &c.account, |b| b.password = Some(keep))?;
+                    bundle::store_password(&creds, &c.slot, &c.account, keep)?;
                     secret
                 }
             };
@@ -441,7 +447,12 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let remote = match account {
                 Some(account) => {
                     let c = ctx(cli, &p, &creds, account);
-                    Portal::open(&c)?.sign_out()?
+                    let out = Portal::open(&c).and_then(|mut portal| portal.sign_out());
+                    match out {
+                        // No session to end at Kin; what is left still goes.
+                        Err(e) if args.forget && bundle::is_lost(&e) => false,
+                        out => out?,
+                    }
                 }
                 None => false,
             };
@@ -481,13 +492,15 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             Ok(())
         }
         AuthCmd::SetCredential(args) => {
+            check_from_env(&args.source)?;
             let p = profile(cli, store)?;
             let account = session::account(&p.settings, &p.name, None)?;
             let creds = Store::for_binary(BIN)?;
-            if bundle::load(&creds, &p.slot, &account)?
-                .and_then(|b| b.password)
-                .is_some()
-                && !args.overwrite
+            // Not read with --overwrite, which also replaces one that does not read.
+            if !args.overwrite
+                && bundle::load(&creds, &p.slot, &account)?
+                    .and_then(|b| b.password)
+                    .is_some()
             {
                 return Err(CliError::Usage(
                     "a password is already stored; pass --overwrite to replace it".into(),
@@ -495,12 +508,29 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             }
             let secret = args.source.read(None)?;
             let keep = secret.expose().to_string();
-            bundle::update(&creds, &p.slot, &account, |b| b.password = Some(keep))?;
+            bundle::store_password(&creds, &p.slot, &account, keep)?;
             if !cli.common.quiet {
                 eprintln!("password stored");
             }
             Ok(())
         }
+    }
+}
+
+/// `--from-env` takes a variable's name. A value that names none may be the
+/// password itself, so it is refused before anything else and not repeated.
+fn check_from_env(source: &SecretSourceArgs) -> Result<(), CliError> {
+    match source.from_env.as_deref() {
+        Some(var)
+            if var.is_empty() || var.contains(['=', '\0']) || std::env::var_os(var).is_none() =>
+        {
+            Err(CliError::Usage(
+                "--from-env takes the name of an environment variable, and none is set by the \
+                 name given (not repeated here, in case it was the password)"
+                    .into(),
+            ))
+        }
+        _ => Ok(()),
     }
 }
 

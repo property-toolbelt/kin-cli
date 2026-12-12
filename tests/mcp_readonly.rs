@@ -4,7 +4,7 @@
 //! in memory and the host is an argument of `LivePortal::new`, which no setting or
 //! variable reaches.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -12,12 +12,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kin::bundle::{Bundle, BundleStore, MemVault};
+use kin::bundle::{self, Bundle, BundleStore, MemVault};
 use kin::jar::{Jar, SESSION_COOKIE};
 use kin::mcp::{KinTools, LivePortal};
 use pk_cli_auth::profile::Slot;
 use pk_cli_config::ConfigStore;
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use pk_cli_mcp::conformance::{assert_fits, call};
 use pk_cli_mcp::{CallToolResult, Toolset};
 use serde_json::{json, Value};
@@ -198,7 +198,7 @@ struct Vault_ {
     loads: Rc<Cell<u32>>,
     writes: Rc<Cell<u32>>,
     /// What a load fails with, when a test makes it fail.
-    broken: Rc<Cell<Option<&'static str>>>,
+    broken: Rc<RefCell<Option<CliError>>>,
 }
 
 impl BundleStore for Vault_ {
@@ -207,8 +207,8 @@ impl BundleStore for Vault_ {
     }
     fn load(&self, account: &Slot) -> Result<Option<Bundle>, CliError> {
         self.loads.set(self.loads.get() + 1);
-        if let Some(message) = self.broken.get() {
-            return Err(CliError::Keychain(message.to_string()));
+        if let Some(e) = self.broken.borrow().clone() {
+            return Err(e);
         }
         self.inner.load(account)
     }
@@ -497,8 +497,8 @@ fn no_configured_login_is_an_auth_error_before_the_keychain() {
 #[test]
 fn a_keychain_error_says_nothing_of_the_item_or_the_account() {
     let (tools, stub, vault) = signed_in(Arc::new(|_, target| fixtures(target)));
-    vault.broken.set(Some(
-        "someone@example.com: invalid type: string \"dummy-fragment\", expected a bundle",
+    *vault.broken.borrow_mut() = Some(CliError::Keychain(
+        "someone@example.com: invalid type: string \"dummy-fragment\", expected a bundle".into(),
     ));
     let result = call(&tools, "kin_policies", json!({}));
     assert!(result.is_error());
@@ -507,6 +507,28 @@ fn a_keychain_error_says_nothing_of_the_item_or_the_account() {
     assert!(!text.contains("`kin auth"), "{text}");
     for held_back in ["someone", "example.com", "dummy-fragment", "bundle"] {
         assert!(!text.contains(held_back), "{held_back} in {text}");
+    }
+    assert!(stub.seen().is_empty());
+}
+
+/// What the user can do about a stored session that was not read, by its cause,
+/// naming the server's own profile wherever it names a command.
+#[test]
+fn an_unread_session_says_what_to_do_for_this_profile() {
+    let (tools, stub, vault) = signed_in(Arc::new(|_, target| fixtures(target)));
+    let secret = || CliError::Auth("someone@example.com".into());
+    for (reason, says) in [
+        (Reason::CredentialUnreadable, "answer its dialog"),
+        (Reason::KeychainUnreachable, "restart the MCP server"),
+        (bundle::UNREADABLE, "`kin --profile home auth login`"),
+    ] {
+        *vault.broken.borrow_mut() = Some(secret().because(reason));
+        let result = call(&tools, "kin_policies", json!({}));
+        assert!(result.is_error());
+        let text = result.text();
+        assert!(text.contains(says), "{text}");
+        assert!(!text.contains("someone"), "{text}");
+        assert!(!text.contains("<NAME>"), "{text}");
     }
     assert!(stub.seen().is_empty());
 }

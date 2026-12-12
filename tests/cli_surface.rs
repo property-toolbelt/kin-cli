@@ -421,3 +421,22 @@ fn config_round_trips_through_a_temp_dir() {
         .success()
         .stdout(predicate::str::contains(home.to_str().unwrap()));
 }
+
+/// `--from-env` given the password instead of a variable's name: refused before the
+/// profile or the keychain, and not repeated. One that looks like a name is too.
+#[test]
+fn a_secret_given_to_from_env_is_refused_and_not_repeated() {
+    let home = with_profiles(serde_json::json!({"username": "pat@example.com"}));
+    for pasted in ["dummyPassword1", "dummy-password!", "dummy=password", ""] {
+        for command in ["login", "set-credential"] {
+            let out = kin(&home)
+                .args(["--profile", "work", "auth", command, "--from-env", pasted])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{command} {pasted}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("name of an environment variable"), "{said}");
+            assert!(pasted.is_empty() || !said.contains(pasted), "{said}");
+        }
+    }
+}

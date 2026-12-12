@@ -129,8 +129,9 @@ command with the profile you give it.
 asks for one thing, the profile's name: the bundled `kin` reads the session your installed
 `kin` stored for it. On
 macOS the bundled binary is a different program to the keychain, so its first call
-raises a keychain prompt for the `piekstra.kin` item; choose **Always Allow**, or every
-call will ask again.
+raises a keychain prompt for the `piekstra.kin` item (the vault's key, or an adopted
+profile's sign-in); choose **Always Allow**, or it will ask again. A call waits 20 seconds for
+the answer, then says the prompt is open.
 
 Any other MCP client that launches a local server can run `kin mcp --profile <NAME>`.
 
@@ -164,6 +165,16 @@ premiums, your lender's name, document names and payments pass through Cloudflar
 reach Claude, and detailed results add applicants' names and the loan number
 ([`SECURITY.md`](SECURITY.md)). While the computer sleeps, the tools answer that it is
 offline.
+
+An agent set up before 0.3.0 starts `kin` without `--profile`, and answers every call with a
+usage error. Add `<string>--profile</string>` and `<string>home</string>` (your profile's name)
+to the end of `ProgramArguments` in its plist, then load the edited file, which
+`launchctl kickstart` does not do:
+
+```console
+$ launchctl bootout gui/$(id -u)/com.piekstra.kin-mcp-http
+$ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.piekstra.kin-mcp-http.plist
+```
 
 After `kin self-update`, restart the server: a running one keeps the old code, and its
 launchd agent restarts it only when it exits. Its start line names the version.
