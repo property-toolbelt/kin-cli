@@ -257,11 +257,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 }
 
 /// The profile a command acts on (`--profile`, required), read before any
-/// keychain or network work: its name, the config, its settings and where its
+/// keychain or network work: its name, its settings and where its
 /// bundle is kept.
 struct Profile {
     name: ProfileName,
-    cfg: Config,
     settings: Settings,
     slot: Slot,
 }
@@ -273,7 +272,6 @@ fn profile(cli: &Cli, store: &ConfigStore) -> Result<Profile, CliError> {
     let slot = session::slot(&cfg.profiles, &name);
     Ok(Profile {
         name,
-        cfg,
         settings,
         slot,
     })
@@ -319,27 +317,18 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             // before a password is read or a code is sent.
             session::mailbox(&p.settings)?;
             let name = p.name.clone();
-            let account = session::account(&p.settings, &name, username.as_deref())
-                .map_err(|_| {
-                    CliError::Usage(format!(
-                        "profile `{name}` has no Kin login yet: pass --username <EMAIL> the first time"
-                    ))
-                })?;
-            let changed = (username.is_some() && p.settings.username != username)
-                || (channel.is_some() && p.settings.otp_channel != channel);
-            if changed {
-                p.cfg.update_settings(&name, |s| {
-                    if username.is_some() {
-                        s.username = username.clone();
-                    }
-                    if channel.is_some() {
-                        s.otp_channel = channel.clone();
-                    }
-                    Ok(())
-                })?;
-                config::save(store, &p.cfg)?;
-                p.settings = p.cfg.settings(&name)?;
+            // Refused before anything is stored.
+            session::account(&p.settings, &name, username.as_deref()).map_err(|_| {
+                CliError::Usage(format!(
+                    "profile `{name}` has no Kin login yet: pass --username <EMAIL> the first time"
+                ))
+            })?;
+            if username.is_some() || channel.is_some() {
+                let cfg =
+                    config::store_login(store, &name, username.as_deref(), channel.as_deref())?;
+                p.settings = cfg.settings(&name)?;
             }
+            let account = session::account(&p.settings, &name, None)?;
             let creds = Store::for_binary(BIN)?;
             let c = ctx(cli, &p, &creds, account);
 
@@ -414,7 +403,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             Ok(())
         }
         AuthCmd::Logout(args) => {
-            let mut p = profile(cli, store)?;
+            let p = profile(cli, store)?;
             let keychain = CredentialStore::for_binary(BIN);
             let Some(account) = p.settings.username.clone() else {
                 // The bearer token outlives any login, and is what --forget promises.
@@ -445,12 +434,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 token_removed = Some(keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?);
                 // This profile's settings only: the others are other logins. The
                 // profile stays, empty; `kin profiles remove` drops the name.
-                let name = p.name.clone();
-                p.cfg.update_settings(&name, |s| {
-                    *s = Settings::default();
-                    Ok(())
-                })?;
-                config::save(store, &p.cfg)?;
+                config::forget_settings(store, &p.name, &p.settings)?;
             }
             if !cli.common.quiet {
                 eprintln!(
@@ -549,15 +533,15 @@ fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), Cli
             // The key and value are checked first, so a bad one (plain `gro`
             // as the mailbox) is refused whatever the profile.
             Settings::default().set(key, value)?;
-            let mut p = profile(cli, store)?;
-            p.cfg.update_settings(&p.name, |s| s.set(key, value))?;
-            config::save(store, &p.cfg)
+            let name = profile(cli, store)?.name;
+            config::update(store, |cfg| {
+                cfg.update_settings(&name, |s| s.set(key, value))
+            })
         }
         ConfigCmd::Unset { key } => {
             Settings::default().unset(key)?;
-            let mut p = profile(cli, store)?;
-            p.cfg.update_settings(&p.name, |s| s.unset(key))?;
-            config::save(store, &p.cfg)
+            let name = profile(cli, store)?.name;
+            config::update(store, |cfg| cfg.update_settings(&name, |s| s.unset(key)))
         }
     }
 }

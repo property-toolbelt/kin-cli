@@ -22,10 +22,10 @@ const TOOLS: [&str; 4] = [
 
 fn kin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_kin"));
-    c.env_remove("KIN_MCP_TOKEN").env(
-        "XDG_CONFIG_HOME",
-        std::env::temp_dir().join(format!("kin-mcp-http-test-{}", std::process::id())),
-    );
+    let home = std::env::temp_dir().join(format!("kin-mcp-http-test-{}", std::process::id()));
+    c.env_remove("KIN_MCP_TOKEN")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home);
     c
 }
 

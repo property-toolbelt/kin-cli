@@ -47,7 +47,13 @@ Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
   it on.
 - Messages that name a command (`auth login --code`, sign in again) name it with the
   profile: `kin --profile <NAME> auth login …`.
-- cli-common v0.49.0, up from v0.29.0.
+- Two `kin` commands that change the config at once both take effect: each change is a locked
+  read-modify-write (`config.json.lock` in `~/.config/kin/`, empty and never removed). Before,
+  one of them could be lost. A command that finds the lock held for 10 seconds exits 5 having
+  changed nothing. A `kin` from before 0.3.0 does not take the lock.
+- `auth logout --forget` and `profiles rename|remove` refuse (exit 1) to overwrite a change
+  another command made to the same profile while they ran. Run them again to finish.
+- cli-common v0.50.0, up from v0.29.0.
 
 ### Rolling back
 

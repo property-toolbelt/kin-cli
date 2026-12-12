@@ -8,6 +8,7 @@
 
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
+use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::CliError;
 use pk_cli_secrets::{OpRef, SourceOrder};
 use serde::{Deserialize, Serialize};
@@ -142,27 +143,99 @@ impl Config {
 /// top-level (pre-profiles) settings: `config.json.pre-profiles`.
 pub const PRE_PROFILES_SUFFIX: &str = "pre-profiles";
 
-/// Save `cfg`. When this write drops the top-level settings kin kept before
-/// profiles (they move under the adopted profile, or go with it), the file as
-/// it was is copied to `config.json.pre-profiles` first, once: kin 0.2 reads
-/// only those keys, so the copy is how to go back to it.
-pub fn save(store: &ConfigStore, cfg: &Config) -> Result<(), CliError> {
-    let path = store.path()?;
-    if cfg.legacy.is_empty() && path.exists() {
-        let on_disk: Config = store.load()?;
-        if !on_disk.legacy.is_empty() {
-            let mut name = path.as_os_str().to_owned();
-            name.push(format!(".{PRE_PROFILES_SUFFIX}"));
-            let copy = std::path::PathBuf::from(name);
-            if !copy.exists() {
-                // `copy` keeps the file's owner-only mode.
-                std::fs::copy(&path, &copy).map_err(|e| {
-                    CliError::Other(format!("keeping a copy at {}: {e}", copy.display()))
-                })?;
-            }
+/// Change the config: every write kin makes to it but the `profiles`
+/// command's own goes through here. One [`ConfigStore::update`], so `change`
+/// sees the file as it is now, under the config lock, and no concurrent writer
+/// is undone. Do keychain and network work before, never inside `change`.
+///
+/// When the write drops the top-level settings kin kept before profiles (they
+/// move under the adopted profile, or go with it), the file as it was is
+/// copied to `config.json.pre-profiles` first, once: kin 0.2 reads only those
+/// keys, so the copy is how to go back to it.
+pub fn update<R>(
+    store: &ConfigStore,
+    change: impl FnOnce(&mut Config) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    store.update(|cfg: &mut Config| {
+        let had_top_level = !cfg.legacy.is_empty();
+        let result = change(cfg)?;
+        if had_top_level && cfg.legacy.is_empty() {
+            // The file still holds what was loaded: it is written after this.
+            keep_pre_profiles_copy(store)?;
         }
+        Ok(result)
+    })
+}
+
+/// Copy the config file to `config.json.pre-profiles`, owner-only and whole or
+/// not at all, unless a copy is there.
+fn keep_pre_profiles_copy(store: &ConfigStore) -> Result<(), CliError> {
+    let path = store.path()?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{PRE_PROFILES_SUFFIX}"));
+    let copy = std::path::PathBuf::from(name);
+    if copy.exists() {
+        return Ok(());
     }
-    store.save(cfg)
+    std::fs::read(&path)
+        .and_then(|bytes| private_file::write(&copy, &bytes, Replace::Always))
+        .map_err(|e| CliError::Other(format!("keeping a copy at {}: {e}", copy.display())))
+}
+
+/// `auth login --username|--channel`: store what was given for `name`, and
+/// return the config as it now is. What is already in effect writes nothing,
+/// so an adopted profile's top-level settings stay where they are.
+pub fn store_login(
+    store: &ConfigStore,
+    name: &ProfileName,
+    username: Option<&str>,
+    channel: Option<&str>,
+) -> Result<Config, CliError> {
+    update(store, |cfg| {
+        let now = cfg.settings(name)?;
+        let differs = |given: Option<&str>, kept: &Option<String>| {
+            given.is_some_and(|given| kept.as_deref() != Some(given))
+        };
+        if differs(username, &now.username) || differs(channel, &now.otp_channel) {
+            cfg.update_settings(name, |s| {
+                if let Some(username) = username {
+                    s.username = Some(username.to_string());
+                }
+                if let Some(channel) = channel {
+                    s.otp_channel = Some(channel.to_string());
+                }
+                Ok(())
+            })?;
+        }
+        Ok(cfg.clone())
+    })
+}
+
+/// `auth logout --forget`: clear `name`'s settings, once its password and
+/// session are gone. `read` is what they were when the command began. If
+/// another command changed them since (a new sign-in, say), or renamed or
+/// removed the profile, this refuses and leaves that change in place.
+pub fn forget_settings(
+    store: &ConfigStore,
+    name: &ProfileName,
+    read: &Settings,
+) -> Result<(), CliError> {
+    update(store, |cfg| {
+        if !cfg.profiles.contains(name) || cfg.settings(name)? != *read {
+            return Err(CliError::Other(format!(
+                "profile `{name}` changed while this command signed it out; the config is left \
+                 as the other change made it"
+            ))
+            .with_remedy(
+                "see `kin profiles list`, then run `kin --profile <NAME> auth logout --forget` \
+                 again to finish",
+            ));
+        }
+        cfg.update_settings(name, |s| {
+            *s = Settings::default();
+            Ok(())
+        })
+    })
 }
 
 pub fn validate_channel(v: &str) -> Result<String, CliError> {
@@ -316,40 +389,145 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_first_write_that_drops_the_top_level_keeps_a_copy() {
+    /// A config file holding `contents`, its lock beside it: no test reaches
+    /// the real `~/.config`.
+    fn on_disk(contents: serde_json::Value) -> (ConfigStore, std::path::PathBuf) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "kin-config-copy-{}-{}",
+            "kin-config-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
+        std::fs::write(dir.join("config.json"), contents.to_string()).unwrap();
+        (store_in(&dir), dir)
+    }
+
+    fn store_in(dir: &std::path::Path) -> ConfigStore {
+        ConfigStore::new("kin")
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(dir)
+    }
+
+    #[test]
+    fn the_first_write_that_drops_the_top_level_keeps_a_copy() {
+        let before = serde_json::json!({
+            "username": "old@example.com",
+            "profiles": {"home": {"legacy_credential": "old@example.com"}, "work": {}}
+        });
+        let (store, dir) = on_disk(before.clone());
+        let copy = dir.join("config.json.pre-profiles");
+
+        // A write that keeps the top level makes no copy.
+        update(&store, |cfg| {
+            cfg.update_settings(&name("work"), |s| s.set("policy", "KIN-2"))
+        })
+        .unwrap();
+        assert!(!copy.exists());
+
+        // Nor does one that fails.
+        let refused: Result<(), _> = update(&store, |cfg| {
+            cfg.legacy = Settings::default();
+            Err(CliError::Other("no".into()))
+        });
+        assert!(refused.is_err());
+        assert!(!copy.exists());
+
+        update(&store, |cfg| {
+            cfg.update_settings(&name("home"), |s| s.set("policy", "KIN-1"))
+        })
+        .unwrap();
+        let read = |path: &std::path::Path| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        assert_eq!(read(&copy)["username"], "old@example.com");
+        let now = read(&dir.join("config.json"));
+        assert!(now.get("username").is_none());
+        assert_eq!(now["profiles"]["home"]["username"], "old@example.com");
+    }
+
+    /// Settings stored for two profiles at once, with profiles added at the
+    /// same moment, all land.
+    #[test]
+    fn concurrent_writes_all_land() {
+        let (_, dir) = on_disk(serde_json::json!({"profiles": {"home": {}, "work": {}}}));
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (dir, barrier) = (&dir, &barrier);
+                scope.spawn(move || {
+                    let store = store_in(dir);
+                    barrier.wait();
+                    update(&store, |cfg| match i {
+                        0 => cfg.update_settings(&name("home"), |s| s.set("policy", "KIN-1")),
+                        1 => cfg.update_settings(&name("work"), |s| s.set("mailbox", "gro:work")),
+                        2 => cfg.update_settings(&name("work"), |s| s.set("policy", "KIN-2")),
+                        _ => {
+                            cfg.profiles.add(name(&format!("p{i}")));
+                            Ok(())
+                        }
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let cfg: Config = store_in(&dir).load().unwrap();
+        assert_eq!(cfg.profiles.names().count(), 7);
+        let of = |n: &str| cfg.settings(&name(n)).unwrap();
+        assert_eq!(of("home").policy.as_deref(), Some("KIN-1"));
+        assert_eq!(of("work").policy.as_deref(), Some("KIN-2"));
+        assert_eq!(of("work").mailbox.as_deref(), Some("gro:work"));
+    }
+
+    #[test]
+    fn a_login_stores_what_it_was_given_and_nothing_else() {
         let before = serde_json::json!({
             "username": "old@example.com",
             "profiles": {"home": {"legacy_credential": "old@example.com"}}
         });
-        std::fs::write(&path, before.to_string()).unwrap();
-        let store = ConfigStore::new("kin").with_override(Some(path.clone()));
-        let copy = dir.join("config.json.pre-profiles");
+        let (store, dir) = on_disk(before);
+        // In effect already, from the top level: nothing moves.
+        store_login(&store, &name("home"), Some("old@example.com"), None).unwrap();
+        assert!(!dir.join("config.json.pre-profiles").exists());
 
-        // A write that keeps the top level makes no copy.
+        let cfg = store_login(&store, &name("home"), None, Some("text")).unwrap();
+        let s = cfg.settings(&name("home")).unwrap();
+        assert_eq!(s.username.as_deref(), Some("old@example.com"));
+        assert_eq!(s.otp_channel.as_deref(), Some("text"));
+
+        // Removed since the command read it: refused, not written back.
+        let gone = store_login(&store, &name("work"), Some("pat@example.com"), None);
+        assert_eq!(gone.unwrap_err().exit_code(), 2);
         let cfg: Config = store.load().unwrap();
-        save(&store, &cfg).unwrap();
-        assert!(!copy.exists());
+        assert!(!cfg.profiles.contains(&name("work")));
+    }
 
-        let mut cfg: Config = store.load().unwrap();
-        cfg.update_settings(&name("home"), |s| s.set("policy", "KIN-1"))
-            .unwrap();
-        save(&store, &cfg).unwrap();
-        let kept: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
-        assert_eq!(kept["username"], "old@example.com");
-        let now: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(now.get("username").is_none());
-        assert_eq!(now["profiles"]["home"]["username"], "old@example.com");
+    #[test]
+    fn a_forget_clears_only_the_settings_it_signed_out() {
+        let (store, _) = on_disk(serde_json::json!({"profiles": {
+            "home": {"username": "home@example.com"},
+            "work": {"username": "work@example.com"}
+        }}));
+        let of = |n: &str| {
+            let cfg: Config = store.load().unwrap();
+            cfg.settings(&name(n)).unwrap()
+        };
+        let read = of("work");
+        // Another command stores a setting while this one signs out.
+        update(&store, |cfg| {
+            cfg.update_settings(&name("work"), |s| s.set("policy", "KIN-1"))
+        })
+        .unwrap();
+        assert!(forget_settings(&store, &name("work"), &read).is_err());
+        assert_eq!(of("work").policy.as_deref(), Some("KIN-1"));
+        // Run again, it reads the settings as they now are, and finishes.
+        forget_settings(&store, &name("work"), &of("work")).unwrap();
+        assert!(of("work").is_empty());
+        assert!(!of("home").is_empty());
+        // A profile renamed or removed meanwhile is not reported as forgotten.
+        let gone = forget_settings(&store, &name("office"), &Settings::default());
+        assert_eq!(gone.unwrap_err().exit_code(), 1);
     }
 
     #[test]

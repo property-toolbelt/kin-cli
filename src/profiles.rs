@@ -10,7 +10,7 @@
 //! with it.
 
 use pk_cli_auth::vault::{KeyStore, ProfileMove, Vault};
-use pk_cli_config::profile::command::ProfileHost;
+use pk_cli_config::profile::command::{update_in, Change, ProfileHost};
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
@@ -52,9 +52,16 @@ impl ProfileHost for Host<'_> {
     }
 
     fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
-        let mut cfg: Config = self.config.load()?;
-        cfg.profiles = profiles.clone();
-        self.config.save(&cfg)
+        self.update(&mut |now| {
+            *now = profiles.clone();
+            Ok(())
+        })
+    }
+
+    /// The profiles are in the config file other commands write too, so every
+    /// change is the store's locked read-modify-write.
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(self.config, |cfg: &mut Config| &mut cfg.profiles, change)
     }
 
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
@@ -75,11 +82,14 @@ impl ProfileHost for Host<'_> {
                 self.keychain.delete(account)?;
                 // The top-level settings were that sign-in's; no profile
                 // reads them once it is gone.
-                let mut cfg: Config = self.config.load()?;
-                if !cfg.legacy.is_empty() {
-                    cfg.legacy = Settings::default();
-                    crate::config::save(self.config, &cfg)?;
-                }
+                // Checked again under the lock: only while this profile
+                // still owns that sign-in.
+                crate::config::update(self.config, |cfg| {
+                    if cfg.profiles.legacy_credential(name) == Some(account) {
+                        cfg.legacy = Settings::default();
+                    }
+                    Ok(())
+                })?;
             }
             None => {
                 let moved = self.vault.remove_profile(name.as_str())?;
@@ -146,7 +156,9 @@ mod tests {
             std::fs::write(&path, config.to_string()).unwrap();
             World {
                 root: root.clone(),
-                config: ConfigStore::new(BIN).with_override(Some(path)),
+                config: ConfigStore::new(BIN)
+                    .with_override(Some(path))
+                    .with_lock_dir(root.join("lock")),
                 keychain: MemoryKeys::new(),
                 vault: Vault::new(MemoryKeys::new(), root.join("vault")),
             }
@@ -172,6 +184,7 @@ mod tests {
 
         /// Make config writes fail (the directory read-only) or work again.
         /// The vault's own directory is apart and stays writable.
+        #[cfg(unix)]
         fn config_writable(&self, writable: bool) {
             use std::os::unix::fs::PermissionsExt;
             let mode = if writable { 0o700 } else { 0o500 };

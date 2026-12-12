@@ -3,7 +3,7 @@
 `kin` is a read-only CLI for the Kin Insurance customer portal
 (`app.kin.com`): policies, coverages and deductibles, documents, payments.
 It conforms to the piekstra-cli/1 spec and is built on the `pk-cli-*` crates
-from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.49.0**.
+from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.50.0**.
 
 ## Layout
 
@@ -45,8 +45,14 @@ started without one is a usage error naming the flag and the profiles.
   old login's bundle (`bundle::load`, `bundle::update`); its first write
   replaces it.
 - The first write that drops the top-level settings copies the file to
-  `config.json.pre-profiles` (`config::save`), the way back to 0.2, which
+  `config.json.pre-profiles` (`config::update`), the way back to 0.2, which
   reads only those keys.
+- Every config write is a locked read-modify-write: `config::update`, or
+  `update_in` for the `profiles` command (`ProfileHost::update`). Never
+  `load`, then a keychain or network call, then `save`. Do that work first,
+  then update, re-checking in the closure what it relied on
+  (`config::forget_settings`). The lock is in `~/.config/kin/`, from `HOME`,
+  so a test sets `HOME` as well as `XDG_CONFIG_HOME`, or `with_lock_dir`.
 - `kin profiles adopt <NAME>` names the pre-profiles item (service
   `piekstra.kin`, account = the top-level `username`), found with a quiet
   keychain read; the item is never renamed, so its Always Allow carries over.

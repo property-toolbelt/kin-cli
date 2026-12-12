@@ -47,8 +47,11 @@ fn the_manifest_lists_exactly_the_served_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
+    let home = std::env::temp_dir().join(format!("kin-packaging-test-{}", std::process::id()));
     let out = Command::new(env!("CARGO_BIN_EXE_kin"))
         .args(["mcp", "--list-tools"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
         .output()
         .unwrap();
     assert!(out.status.success());
