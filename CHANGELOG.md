@@ -90,33 +90,54 @@ writes the config. 0.3.0 moves the adopted profile's settings out of the top lev
 first change (`config set|unset`, or `auth login --username|--channel`). So the first
 `profiles adopt` or `profiles add` keeps the file as 0.2.x left it, as
 `config.json.pre-profiles`. To go back, save the 0.3.0 config first, since it holds the
-settings of every profile added since, then restore that copy and install 0.2.x:
+settings of every profile added since, then restore that copy:
 
 ```sh
-cd ~/.config/kin                              # or where `kin config path` says
-cp config.json config.json.profiles           # the profiles, for later
-cp config.json.pre-profiles config.json
+test ! -e ~/.config/kin/config.json.profiles &&
+  cp ~/.config/kin/config.json ~/.config/kin/config.json.profiles &&
+  cp ~/.config/kin/config.json.pre-profiles ~/.config/kin/config.json
 ```
 
-There is no `config.json.pre-profiles` once the adopted profile was forgotten or removed:
-skip that line, and sign in again with 0.2.x. Otherwise 0.2.x finds its sign-in, because the
-keychain item never moved. It cannot reach the sign-ins of profiles added since; they stay
-in `~/.config/kin/vault/`.
+Then install 0.2.x. The commands here use the default folder; with `XDG_CONFIG_HOME` set, use
+the one `kin config path` names. Each block stops before it would overwrite a saved file, so
+running one twice changes nothing more.
+
+- There is no `config.json.pre-profiles` when 0.3.0 wrote the first config, or once the
+  adopted profile was forgotten or removed. The last line then fails with the config saved:
+  go on, and sign in again with 0.2.x.
+- Otherwise 0.2.x finds its sign-in, because the keychain item never moved. What 0.3.0
+  changed since (`config set|unset`, `auth login --username|--channel`) is not in the
+  restored file: set it again.
+- 0.2.x cannot reach the sign-ins of profiles added since. They stay in
+  `~/.config/kin/vault/`.
+- `config.json.profiles` names your logins, and no `kin` command removes it. Delete it if you
+  are not going back to 0.3.0.
 
 To get the profiles back, install 0.3.0 again and, before any other `kin` command:
 
 ```sh
-cd ~/.config/kin
-cp config.json config.json.pre-profiles       # 0.2.x's newest settings, for another way back
-mv config.json.profiles config.json
+test -e ~/.config/kin/config.json.profiles &&
+  cp ~/.config/kin/config.json ~/.config/kin/config.json.pre-profiles &&
+  mv ~/.config/kin/config.json.profiles ~/.config/kin/config.json
 ```
 
-Every profile then has the settings and the sign-in it had, the adopted one included, with
-no `profiles adopt` to run. A setting changed with 0.2.x in between is only in
-`config.json.pre-profiles`: set it again with `kin --profile <NAME> config set`. A login that
-0.2.x signed out of needs `kin --profile <NAME> auth login`. If that was with
-`auth logout --forget`, there is no `config.json` to copy: delete `config.json.pre-profiles`
-in place of the first `cp`.
+The first copy keeps 0.2.x's newest settings for another way back. If 0.2.x's
+`auth logout --forget` deleted `config.json`, that copy fails and nothing changes. Run this
+instead, which also removes the old copy, since it names the forgotten login:
+
+```sh
+test ! -e ~/.config/kin/config.json && test -e ~/.config/kin/config.json.profiles &&
+  rm -f ~/.config/kin/config.json.pre-profiles &&
+  mv ~/.config/kin/config.json.profiles ~/.config/kin/config.json
+```
+
+Every profile then has the settings it had, and its sign-in unless 0.2.x signed out of it,
+with no `profiles adopt` to run. What 0.2.x changed in between is not in the file:
+
+- `config set|unset`: make the change again with `kin --profile <NAME> config set|unset`.
+- `auth login --username|--channel`: run `kin --profile <NAME> auth login` with the same
+  flags.
+- `auth logout`: run `kin --profile <NAME> auth login`.
 
 ## 0.2.1 — 2026-11-04
 

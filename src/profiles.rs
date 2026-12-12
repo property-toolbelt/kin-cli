@@ -357,8 +357,59 @@ mod tests {
         assert!(w.cfg().legacy.is_empty());
     }
 
-    /// The CHANGELOG's "Rolling back" steps, there and back: every profile has
-    /// the settings and the sign-in it had, and the copy is 0.2's newest file.
+    /// The `sh` blocks under "Rolling back" in CHANGELOG.md: to 0.2, to this
+    /// version again, and that after 0.2 deleted its config.
+    #[cfg(unix)]
+    fn rollback_steps() -> [String; 3] {
+        let text = include_str!("../CHANGELOG.md");
+        let section = text.split_once("\n### Rolling back\n").unwrap().1;
+        let section = section.split_once("\n## ").unwrap().0;
+        let blocks: Vec<String> = section
+            .split("```sh\n")
+            .skip(1)
+            .map(|block| block.split_once("```").unwrap().0.to_string())
+            .collect();
+        blocks.try_into().unwrap()
+    }
+
+    #[cfg(unix)]
+    impl World {
+        /// Run `script` with `~/.config/kin` this world's directory. Whether it
+        /// succeeded.
+        fn sh(&self, script: &str) -> bool {
+            let home = self.root.join("home");
+            if !home.exists() {
+                std::fs::create_dir_all(home.join(".config")).unwrap();
+                std::os::unix::fs::symlink(&self.root, home.join(".config/kin")).unwrap();
+            }
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .env("HOME", &home)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        }
+
+        /// The config and its two copies, each `None` when it is not there.
+        fn files(&self) -> [Option<String>; 3] {
+            ["", ".profiles", ".pre-profiles"]
+                .map(|s| std::fs::read_to_string(self.root.join(format!("config.json{s}"))).ok())
+        }
+
+        /// Run `script`, then again: the second run fails and changes nothing.
+        fn sh_twice(&self, script: &str) {
+            assert!(self.sh(script), "{script}");
+            let after = self.files();
+            assert!(!self.sh(script), "{script}");
+            assert_eq!(self.files(), after, "{script}");
+        }
+    }
+
+    /// The CHANGELOG's steps as written, there and back, each run twice: every
+    /// profile has the settings and the sign-in it had, and the copy is 0.2's
+    /// newest file.
+    #[cfg(unix)]
     #[test]
     fn the_rollback_steps_give_the_profiles_back() {
         let w = World::new(serde_json::json!({"username": OLD, "policy": "KIN-1"}));
@@ -383,8 +434,9 @@ mod tests {
         let before = std::fs::read_to_string(file("config.json")).unwrap();
 
         // Back to 0.2, which reads the copy and writes only its own keys.
-        std::fs::copy(file("config.json"), file("config.json.profiles")).unwrap();
-        std::fs::copy(file("config.json.pre-profiles"), file("config.json")).unwrap();
+        let [to_0_2, back, back_after_forget] = rollback_steps();
+        w.sh_twice(&to_0_2);
+        assert_eq!(w.files()[1].as_deref(), Some(before.as_str()));
         let mut old = w.cfg().legacy;
         assert_eq!(old.username.as_deref(), Some(OLD));
         old.set("policy", "KIN-2").unwrap();
@@ -392,12 +444,12 @@ mod tests {
         std::fs::write(file("config.json"), &newest).unwrap();
 
         // And to this version again.
-        std::fs::copy(file("config.json"), file("config.json.pre-profiles")).unwrap();
-        std::fs::rename(file("config.json.profiles"), file("config.json")).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(file("config.json")).unwrap(),
-            before
-        );
+        // The block for a config 0.2 deleted does nothing while there is one.
+        let waiting = w.files();
+        assert!(!w.sh(&back_after_forget));
+        assert_eq!(w.files(), waiting);
+        w.sh_twice(&back);
+        assert_eq!(w.files(), [Some(before), None, Some(newest.clone())]);
         assert_eq!(w.names(), ["home", "work"]);
         let cfg = w.cfg();
         let settings = cfg.settings(&home).unwrap();
@@ -419,6 +471,31 @@ mod tests {
             std::fs::read_to_string(file("config.json.pre-profiles")).unwrap(),
             newest
         );
+    }
+
+    /// The same steps with no copy to restore, and after 0.2 deleted the config.
+    #[cfg(unix)]
+    #[test]
+    fn the_rollback_steps_lose_nothing_where_a_file_is_missing() {
+        let [to_0_2, back, back_after_forget] = rollback_steps();
+        let config = serde_json::json!({"profiles": {"work": {"policy": "KIN-1"}}});
+        let w = World::new(config.clone());
+        let kept = Some(config.to_string());
+
+        // No copy: the config is saved and stays, however often it is run.
+        for _ in 0..2 {
+            assert!(!w.sh(&to_0_2));
+            assert_eq!(w.files(), [kept.clone(), kept.clone(), None]);
+        }
+
+        // 0.2 signed in, then forgot that login, which deletes its config.
+        std::fs::write(w.root.join("config.json.pre-profiles"), "{}").unwrap();
+        std::fs::remove_file(w.root.join("config.json")).unwrap();
+        assert!(!w.sh(&back));
+        assert_eq!(w.files(), [None, kept.clone(), Some("{}".into())]);
+        w.sh_twice(&back_after_forget);
+        assert_eq!(w.files(), [kept, None, None]);
+        assert_eq!(w.names(), ["work"]);
     }
 
     /// Removing a profile whose entries are already gone succeeds.
