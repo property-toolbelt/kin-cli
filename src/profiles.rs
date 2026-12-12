@@ -508,6 +508,43 @@ mod tests {
         assert!(w.keychain.get(OLD).unwrap().is_some());
     }
 
+    /// An adopted profile that was forgotten and signed in again is in the vault:
+    /// leaving for good removes it like an added one, and nothing is left.
+    #[test]
+    fn a_forgotten_adopted_profile_is_removed_from_the_vault() {
+        let w = World::new(serde_json::json!({"username": OLD}));
+        let home = ProfileName::parse("home").unwrap();
+        w.keychain.set(OLD, &Secret::new("{}")).unwrap();
+        w.run(ProfilesCommand::Adopt {
+            name: "home".into(),
+        })
+        .unwrap();
+        // What `config show` prints, and the steps tell the two apart by.
+        let shown = || serde_json::to_string(&w.cfg()).unwrap();
+        assert!(shown().contains("legacy_credential"));
+        let read = w.cfg().settings(&home).unwrap();
+        config::forget_login(&w.config, &home, &read, || w.keychain.delete(OLD)).unwrap();
+        assert!(!shown().contains("legacy_credential"));
+
+        config::store_login(&w.config, &home, Some(OLD), None).unwrap();
+        let Slot::Vault(entry) = crate::session::slot(&w.cfg().profiles, &home) else {
+            panic!("a forgotten profile signs in to the vault");
+        };
+        w.vault.put(&entry, &Secret::new("{}")).unwrap();
+        assert!(w.vault_keys.get(KEY_ACCOUNT).unwrap().is_some());
+
+        w.run(ProfilesCommand::Remove {
+            name: "home".into(),
+            force: true,
+        })
+        .unwrap();
+        assert!(!w.vault.contains(&entry).unwrap());
+        assert!(w.vault_keys.get(KEY_ACCOUNT).unwrap().is_none());
+        assert!(w.keychain.get(OLD).unwrap().is_none());
+        assert!(!shown().contains(OLD));
+        assert!(!w.root.join("config.json.pre-profiles").exists());
+    }
+
     /// Removing a profile takes its entry when that does not decrypt, and the
     /// vault's key only with the last entry.
     #[test]

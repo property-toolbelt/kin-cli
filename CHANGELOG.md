@@ -3,7 +3,7 @@
 All notable changes to `kin` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2026-12-12
 
 Breaking: every command that touches a Kin login now needs `--profile <NAME>`.
 
@@ -189,27 +189,30 @@ with no `profiles adopt` to run. What 0.2.x changed in between is not in the fil
 Last, put `--profile` and the name back in every caller and in the agent's plist, and start the
 agent with the same `bootstrap`.
 
-To leave 0.3.0 for good, remove every profile added under it while 0.3.0 is still installed (if
-you went back already, get the profiles back first). 0.2.x cannot reach or remove their
-sign-ins:
+To leave 0.3.0 for good, remove every profile whose sign-in is in the vault while 0.3.0 is still
+installed (if you went back already, get the profiles back first). 0.2.x cannot reach or remove
+those sign-ins:
 
 ```console
-$ kin profiles list
-$ kin profiles remove <NAME>      # each one but the profile made by `kin profiles adopt`
+$ kin config show                 # a still-adopted profile has `legacy_credential`
+$ kin profiles remove <NAME>      # every profile without it
 ```
 
-Keep the adopted profile: removing it deletes the sign-in 0.2.x uses. Then go back as above,
+Keep a still-adopted profile: removing it deletes the sign-in 0.2.x uses. If you ran
+`auth logout --forget` on the profile made by `kin profiles adopt`, it is no longer adopted:
+remove it too, since anything it signed in to later is in the vault. Then go back as above,
 and when 0.2.x works, delete the two copies, which name your logins:
 
 ```sh
 rm -f ~/.config/kin/config.json.profiles ~/.config/kin/config.json.pre-profiles
 ```
 
-What stays is what 0.2.x uses: `config.json`, and in the keychain (service `piekstra.kin`) its
-sign-in and the `mcp --http` token. The vault's entries and its keychain key went with the last
-profile in it. `~/.config/kin/vault/` and `config.json.lock` hold no secret and no name then, and
-can be deleted too, unless `profiles remove` said that some files did not decrypt: those may
-still hold a sign-in.
+What stays is what 0.2.x uses: `config.json`, and in the keychain (service `piekstra.kin`) the
+adopted sign-in, if it was not forgotten, and the `mcp --http` token. The vault's keychain key
+goes with the last entry, so once no keychain item `vault-key` is left in that service,
+`~/.config/kin/vault/` holds no sign-in. It and `config.json.lock` can then be deleted. While
+that item is there, the vault still holds a sign-in: of a profile not removed yet, or in a file
+that `profiles remove` said did not decrypt.
 
 ## 0.2.1 — 2026-11-04
 
