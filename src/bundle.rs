@@ -9,9 +9,9 @@
 //! Allow carries over. One value, not three, because on macOS every item a
 //! freshly built binary reads is its own permission prompt (SPEC §1.7).
 //!
-//! Two views over the bundle plug it into the shared crates:
-//! [`PasswordView`] is the keychain source of the `SecretResolver`, and
-//! [`ParkedView`] is the `ParkingSlot` the one-time-code login parks in.
+//! [`ParkedView`] plugs the bundle into the shared crates: the `ParkingSlot` the
+//! one-time-code login parks in. The password beside it is sent only through the
+//! guard (`session::GuardedLogin`), and what came of its last try is kept with it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -21,13 +21,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pk_cli_auth::otp::{ParkedLogin, ParkingSlot};
+use pk_cli_auth::password_guard::PasswordGuard;
 use pk_cli_auth::profile::Slot;
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::{Held, KeyStore, Vault, KEY_UNUSABLE};
 use pk_cli_config::profile::StoredProfile;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, Reason};
-use pk_cli_secrets::{CredentialStore, KeychainRead, Secret};
+use pk_cli_secrets::{CredentialStore, Secret};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{normalize_email, Config};
@@ -48,6 +49,28 @@ pub struct Bundle {
     pub jar: Option<Jar>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked: Option<ParkedLogin>,
+    /// What came of the last try of the password, which can stop the next one
+    /// (`pk_cli_auth::password_guard`). In the bundle beside the password, so the two
+    /// are one write.
+    #[serde(flatten)]
+    pub guard: PasswordGuard,
+    /// Codes an unattended sign-in requested whose email the mailbox never gave, since
+    /// the last sign-in. The second stops sign-ins without a person.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub codes_missed: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Bundle {
+    /// Store a sign-in's session, and in the same write clear the count of codes the
+    /// mailbox missed: a second write could fail and lose a sign-in that worked.
+    pub fn signed_in(&mut self, jar: Jar) {
+        self.jar = Some(jar);
+        self.codes_missed = 0;
+    }
 }
 
 impl std::fmt::Debug for Bundle {
@@ -57,6 +80,8 @@ impl std::fmt::Debug for Bundle {
             .field("password", &self.password.as_ref().map(|_| "***"))
             .field("jar", &self.jar)
             .field("parked", &self.parked)
+            .field("guard", &self.guard)
+            .field("codes_missed", &self.codes_missed)
             .finish()
     }
 }
@@ -151,7 +176,9 @@ pub trait BundleStore {
 /// The binary's store: the keychain service `piekstra.kin` for the adopted
 /// item, and the vault for every other profile.
 pub struct Store {
-    pub keychain: CredentialStore,
+    /// The items of `piekstra.kin`: the adopted profile's bundle.
+    pub keychain: Arc<dyn KeyStore>,
+    service: String,
     pub vault: Vault,
     /// Reads of the adopted item that give up, for a server.
     bounded: Option<BoundedItem>,
@@ -163,17 +190,33 @@ const SERVER_WAIT: Duration = Duration::from_secs(20);
 impl Store {
     pub fn new(keychain: CredentialStore, vault: Vault) -> Self {
         Store {
-            keychain,
+            service: keychain.service().to_string(),
+            keychain: Arc::new(keychain),
             vault,
             bounded: None,
         }
     }
 
     pub fn for_binary(bin: &str) -> Result<Self, CliError> {
+        #[cfg(feature = "test-keys")]
+        if let Some(dir) = test_keys::dir()? {
+            return Ok(Self::at(Arc::new(test_keys::Files::at(&dir)), &dir));
+        }
         Ok(Self::new(
             CredentialStore::for_binary(bin),
             Vault::for_binary(bin)?,
         ))
+    }
+
+    /// A store over `keys`, its vault in `dir`: a test's.
+    #[cfg(any(test, feature = "test-keys"))]
+    pub fn at(keys: Arc<dyn KeyStore>, dir: &Path) -> Self {
+        Store {
+            service: "piekstra.kin".into(),
+            vault: Vault::new(Arc::clone(&keys), dir.join("vault")),
+            keychain: keys,
+            bounded: None,
+        }
     }
 
     /// [`for_binary`](Self::for_binary) for a server nobody may be watching: a
@@ -181,8 +224,13 @@ impl Store {
     /// of blocking the call, and while it is open no call raises another. Make
     /// one for the process: its vault reads the key once and keeps it.
     pub fn for_server(bin: &str) -> Result<Self, CliError> {
+        #[cfg(feature = "test-keys")]
+        if test_keys::dir()?.is_some() {
+            return Self::for_binary(bin);
+        }
         Ok(Store {
-            keychain: CredentialStore::for_binary(bin),
+            service: CredentialStore::for_binary(bin).service().to_string(),
+            keychain: Arc::new(CredentialStore::for_binary(bin)),
             vault: Vault::for_binary(bin)?.bound_key_reads(SERVER_WAIT),
             bounded: Some(BoundedItem::new(
                 CredentialStore::for_binary(bin),
@@ -215,17 +263,25 @@ impl Store {
     /// with the last entry. An entry no profile names (an unfinished rename's)
     /// still needs the key, so the vault itself decides, under its lock.
     pub fn forget(&self, slot: &Slot) -> Result<(), CliError> {
-        slot.delete(&self.keychain, &self.vault)?;
+        self.delete_slot(slot)?;
         if matches!(slot, Slot::Vault(_)) {
             self.vault.clear_if_empty()?;
         }
         Ok(())
     }
+
+    fn delete_slot(&self, slot: &Slot) -> Result<bool, CliError> {
+        match slot {
+            Slot::Keychain(account) => self.keychain.delete(account),
+            Slot::Vault(entry) if entry.spared() => Ok(false),
+            Slot::Vault(entry) => self.vault.delete(entry),
+        }
+    }
 }
 
 impl BundleStore for Store {
     fn service(&self) -> &str {
-        self.keychain.service()
+        &self.service
     }
     fn load(&self, slot: &Slot) -> Result<Option<Bundle>, CliError> {
         let stored = match (slot, &self.bounded) {
@@ -240,10 +296,17 @@ impl BundleStore for Store {
         stored.as_ref().map(decode).transpose()
     }
     fn save(&self, slot: &Slot, bundle: &Bundle) -> Result<(), CliError> {
-        slot.set_json(&self.keychain, &self.vault, bundle)
+        match slot {
+            Slot::Keychain(account) => {
+                let json = serde_json::to_string(bundle)
+                    .map_err(|e| CliError::Other(format!("serializing the bundle: {e}")))?;
+                self.keychain.set(account, &Secret::new(json))
+            }
+            Slot::Vault(entry) => self.vault.put_json(entry.own()?, bundle),
+        }
     }
     fn delete(&self, slot: &Slot) -> Result<bool, CliError> {
-        slot.delete(&self.keychain, &self.vault)
+        self.delete_slot(slot)
     }
 }
 
@@ -400,8 +463,12 @@ pub fn store_password(
     store.locked(&mut || {
         let stored = readable(store.load(slot))?;
         let password = password.clone();
+        let guard = PasswordGuard::for_new_password()?;
         apply(store, slot, account, stored, |b| {
-            b.password = Some(password)
+            b.password = Some(password);
+            // What came of an earlier password says nothing about this one.
+            b.guard = guard;
+            b.codes_missed = 0;
         })
     })
 }
@@ -502,25 +569,6 @@ impl BundleStore for Guarded<'_> {
             self.held.set(false);
             done
         })
-    }
-}
-
-/// The bundle's password as the resolver's keychain source. The resolver
-/// asks by account (the login email); the profile's slot answers, and only
-/// with a bundle that is that login's.
-pub struct PasswordView<'a> {
-    pub store: &'a dyn BundleStore,
-    pub slot: &'a Slot,
-}
-
-impl KeychainRead for PasswordView<'_> {
-    fn service(&self) -> &str {
-        self.store.service()
-    }
-    fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
-        Ok(load(self.store, self.slot, account)?
-            .and_then(|b| b.password)
-            .map(Secret::new))
     }
 }
 
@@ -841,32 +889,6 @@ mod tests {
         assert!(vault.load(&a).unwrap().is_none());
     }
 
-    #[test]
-    fn the_password_view_reads_only_the_password() {
-        let vault = MemVault::default();
-        let a = Slot::Vault("a/bundle".into());
-        let b = Slot::Vault("b/bundle".into());
-        update(&vault, &a, "pat@example.com", |b| {
-            b.password = Some("dummy-password".into())
-        })
-        .unwrap();
-        let view = PasswordView {
-            store: &vault,
-            slot: &a,
-        };
-        assert_eq!(
-            view.get("pat@example.com").unwrap().unwrap().expose(),
-            "dummy-password"
-        );
-        // Another login's password is never handed out.
-        assert!(view.get("other@example.com").unwrap().is_none());
-        let other = PasswordView {
-            store: &vault,
-            slot: &b,
-        };
-        assert!(other.get("pat@example.com").unwrap().is_none());
-    }
-
     /// A profile whose username changed: the old login's bundle is neither read
     /// for the new one nor removed by its sign-out, and its first write replaces it.
     #[test]
@@ -1134,6 +1156,135 @@ mod tests {
         }
     }
 
+    /// A bundle with a record of a refused password, and two missed codes.
+    fn guarded_bundle() -> Bundle {
+        use pk_cli_auth::password_guard::{send_password, PasswordGuard, Sender, Unsigned, Why};
+        let mut b = Bundle {
+            password: Some("dummy-password".into()),
+            guard: PasswordGuard::for_new_password().unwrap(),
+            codes_missed: 2,
+            ..Bundle::default()
+        };
+        let refused = send_password(
+            &mut b,
+            |b| &mut b.guard,
+            1_700_000_000,
+            Sender::Run,
+            |_| Ok(()),
+            |_| CliError::Auth("blocked".into()),
+            |_| -> Result<(), Unsigned> {
+                Err(Unsigned::because(
+                    Why::Refused,
+                    CliError::Auth("refused".into()),
+                ))
+            },
+        );
+        assert!(refused.is_err());
+        assert!(b.guard.record().is_some());
+        b
+    }
+
+    /// The record and the count go out and come back; 0.4.0's reader skips both.
+    #[test]
+    fn a_bundle_keeps_its_record_and_count() {
+        let b = guarded_bundle();
+        let json = serde_json::to_string(&b).unwrap();
+        let back: Bundle = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.guard, b.guard);
+        assert_eq!(back.codes_missed, 2);
+        assert_eq!(back.password.as_deref(), Some("dummy-password"));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v["password_block"].is_object(), "{v}");
+        assert_eq!(v["codes_missed"], 2);
+    }
+
+    /// A bundle 0.4.0 wrote has neither: no record, nothing missed, and it reads.
+    #[test]
+    fn a_bundle_from_before_the_guard_reads_as_nothing_on_record() {
+        let json = r#"{"account":"someone@example.com","password":"dummy-password","jar":null}"#;
+        let b: Bundle = serde_json::from_str(json).unwrap();
+        assert!(b.guard.record().is_none());
+        assert_eq!(b.codes_missed, 0);
+        let v = serde_json::to_value(&b).unwrap();
+        assert!(
+            v.get("codes_missed").is_none() && v.get("password_block").is_none(),
+            "{v}"
+        );
+    }
+
+    /// Kin's own `save`, `load` and `delete` (over a `KeyStore`, for the tests' keychain)
+    /// do what the shared `Slot` methods do with a vault entry another profile adopted:
+    /// no read, no write, and a delete that leaves it.
+    #[test]
+    fn a_vault_entry_another_profile_adopted_is_left_as_the_shared_slot_leaves_it() {
+        use pk_cli_auth::profile::ADOPTED_BY_ANOTHER_PROFILE;
+        let dir = std::env::temp_dir().join(format!("kin-spared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = Arc::new(pk_cli_auth::vault::MemoryKeys::new());
+        let store = Store::at(keys, &dir);
+        let profiles: pk_cli_config::profile::Profiles = serde_json::from_str(&format!(
+            r#"{{"work":{{}},"owner1":{{"legacy_credential":"work/{ENTRY}"}}}}"#
+        ))
+        .unwrap();
+        let adopted = format!("work/{ENTRY}");
+        store.vault.put_json(&adopted, &guarded_bundle()).unwrap();
+        let slot = Slot::of(&profiles, &name_of("work"), ENTRY).unwrap();
+        assert!(
+            matches!(&slot, Slot::Vault(entry) if entry.spared()),
+            "{slot:?}"
+        );
+
+        let mine = Bundle::default();
+        for e in [
+            store.load(&slot).map(|_| ()).unwrap_err(),
+            store.save(&slot, &mine).unwrap_err(),
+        ] {
+            assert_eq!(
+                (e.exit_code(), e.reason()),
+                (1, Some(ADOPTED_BY_ANOTHER_PROFILE)),
+                "{e}"
+            );
+        }
+        assert!(!store.delete(&slot).unwrap());
+        assert!(store.vault.get(&adopted).unwrap().is_some());
+
+        // The shared methods, over the same vault, answer the same.
+        let keychain = CredentialStore::new("piekstra.kin.hermetic-tests");
+        let shared = slot
+            .get_json::<Bundle>(&keychain, &store.vault)
+            .unwrap_err();
+        assert_eq!(shared.reason(), Some(ADOPTED_BY_ANOTHER_PROFILE));
+        assert!(!slot.delete(&keychain, &store.vault).unwrap());
+        assert!(store.vault.get(&adopted).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The adopted keychain item holds the bundle as JSON text, as the shared
+    /// `set_json` writes it and `get_json` reads it, and a delete removes it.
+    #[test]
+    fn the_adopted_item_holds_the_bundle_as_json() {
+        let dir = std::env::temp_dir().join(format!("kin-adopted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = Arc::new(pk_cli_auth::vault::MemoryKeys::new());
+        let store = Store::at(keys.clone(), &dir);
+        let slot = Slot::Keychain(ME.into());
+        let b = guarded_bundle();
+        store.save(&slot, &b).unwrap();
+
+        let item = keys.get(ME).unwrap().unwrap();
+        let read: Bundle = serde_json::from_str(item.expose()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&b).unwrap()
+        );
+        assert_eq!(store.load(&slot).unwrap().unwrap().guard, b.guard);
+
+        assert!(store.delete(&slot).unwrap());
+        assert!(keys.get(ME).unwrap().is_none());
+        assert!(store.load(&slot).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn debug_never_shows_the_password() {
         let b = Bundle {
@@ -1141,5 +1292,90 @@ mod tests {
             ..Bundle::default()
         };
         assert!(!format!("{b:?}").contains("dummy-password"));
+    }
+}
+
+/// In a tests' run (`KIN_TEST_KEYS`, feature `test-keys`), the portal the test runs on
+/// 127.0.0.1 (`KIN_TEST_PORTAL`), and no other: a run that names none, or one off this
+/// machine, stops before any request. `None` outside a tests' run.
+#[cfg(feature = "test-keys")]
+pub fn test_portal() -> Result<Option<String>, CliError> {
+    if test_keys::dir()?.is_none() {
+        return Ok(None);
+    }
+    match std::env::var("KIN_TEST_PORTAL") {
+        Ok(base) if base.starts_with("http://127.0.0.1:") => Ok(Some(base)),
+        _ => Err(CliError::Usage(
+            "a run with KIN_TEST_KEYS talks to a portal on 127.0.0.1 alone (KIN_TEST_PORTAL)"
+                .into(),
+        )),
+    }
+}
+
+/// The keychain of the black-box tests: files under their own home. Each `kin` a test
+/// runs is a new build, which a keychain item would make macOS ask about. In a build with
+/// the feature `test-keys` alone, which no release has, so no variable moves a secret of
+/// an installed `kin` into a file.
+#[cfg(feature = "test-keys")]
+pub(crate) mod test_keys {
+    use std::path::{Path, PathBuf};
+
+    use pk_cli_auth::vault::KeyStore;
+    use pk_cli_core::private_file::{self, Replace};
+    use pk_cli_core::CliError;
+    use pk_cli_secrets::{Reach, Secret};
+
+    /// The test's `kin` directory, when `$KIN_TEST_KEYS` is set.
+    pub fn dir() -> Result<Option<PathBuf>, CliError> {
+        let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+        if set("KIN_TEST_KEYS").is_none() {
+            return Ok(None);
+        }
+        match set("XDG_CONFIG_HOME") {
+            Some(base) => Ok(Some(PathBuf::from(base).join("kin"))),
+            None => Err(CliError::Usage(
+                "KIN_TEST_KEYS goes with XDG_CONFIG_HOME, so a test's sign-ins are never the \
+                 owner's"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Owner-only files in an owner-only directory, one for each item.
+    pub struct Files(PathBuf);
+
+    impl Files {
+        pub fn at(dir: &Path) -> Self {
+            Self(dir.join("test-keys"))
+        }
+    }
+
+    fn failed(e: std::io::Error) -> CliError {
+        CliError::Keychain(format!("the test's key file: {e}"))
+    }
+
+    impl KeyStore for Files {
+        fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
+            match std::fs::read_to_string(self.0.join(account)) {
+                Ok(v) => Ok(Some(Secret::new(v))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(failed(e)),
+            }
+        }
+        fn set(&self, account: &str, value: &Secret) -> Result<(), CliError> {
+            private_file::create_dir_all(&self.0).map_err(failed)?;
+            let bytes = value.expose().as_bytes();
+            private_file::write(&self.0.join(account), bytes, Replace::Always).map_err(failed)
+        }
+        fn delete(&self, account: &str) -> Result<bool, CliError> {
+            match std::fs::remove_file(self.0.join(account)) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(failed(e)),
+            }
+        }
+        fn reach(&self) -> Reach {
+            Reach::Reachable
+        }
     }
 }

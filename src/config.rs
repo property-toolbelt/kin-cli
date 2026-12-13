@@ -15,7 +15,7 @@ use pk_cli_core::CliError;
 use pk_cli_secrets::{OpRef, SourceOrder};
 use serde::{Deserialize, Serialize};
 
-pub const KEYS: &str = "username, policy, otp_channel, mailbox, op_ref, secret_sources";
+pub const KEYS: &str = "username, policy, otp_channel, mailbox, op_ref";
 
 /// One login's settings.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,14 +29,18 @@ pub struct Settings {
     /// Where Kin sends the one-time code: `email` (default) or `text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub otp_channel: Option<String>,
-    /// Where to read an emailed code: `gro:<profile>` (that gro profile's
-    /// Gmail), or `none` (default: prompt, or `--code`).
+    /// Where to read an emailed code: `gro:<profile>` (that gro profile's Gmail: kin
+    /// then signs in by itself), or `none` (default: a person is prompted or passes
+    /// `--code`; a run without a terminal does not sign in by itself).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<String>,
-    /// Where 1Password keeps the Kin password (`op://vault/item/field`).
+    /// Where 1Password keeps the Kin password (`op://vault/item/field`), which `auth
+    /// login` and `auth set-credential` fetch and store. No sign-in reads 1Password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_ref: Option<OpRef>,
-    /// Password source order, e.g. `op,keychain` (default `env,keychain,op`).
+    /// The password source order of releases before 0.5.0, no longer read: a sign-in
+    /// sends the stored password alone. Kept so a config that has it still reads, and
+    /// `config unset` removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_sources: Option<SourceOrder>,
 }
@@ -69,7 +73,14 @@ impl Settings {
                 self.mailbox = Some(value.to_string());
             }
             "op_ref" => self.op_ref = Some(value.parse().map_err(CliError::Usage)?),
-            "secret_sources" => self.secret_sources = Some(value.parse().map_err(CliError::Usage)?),
+            "secret_sources" => {
+                return Err(CliError::Usage(
+                    "secret_sources is no longer read: a sign-in sends the stored password \
+                     alone; `auth login --op` or `op_ref` store it from 1Password, and `config \
+                     unset secret_sources` removes the old setting"
+                        .into(),
+                ))
+            }
             other => return Err(unknown_key(other)),
         }
         Ok(())
@@ -84,7 +95,12 @@ impl Settings {
             "mailbox" => self.mailbox = None,
             "op_ref" => self.op_ref = None,
             "secret_sources" => self.secret_sources = None,
-            other => return Err(unknown_key(other)),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown config key `{other}` (known: {KEYS}; `secret_sources`, no longer \
+                     read, can still be unset)"
+                )))
+            }
         }
         Ok(())
     }
@@ -415,6 +431,32 @@ pub fn validate_email(v: &str) -> Result<String, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No longer read, `secret_sources` can be removed and not set; both errors agree.
+    #[test]
+    fn secret_sources_can_only_be_unset() {
+        let mut s = Settings::default();
+        let e = s.set("secret_sources", "keychain").unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("no longer read"), "{e}");
+        assert!(e.to_string().contains("config unset secret_sources"), "{e}");
+        assert!(s.is_empty());
+
+        let mut s: Settings = serde_json::from_str(r#"{"secret_sources":"keychain"}"#).unwrap();
+        assert!(s.secret_sources.is_some());
+        s.unset("secret_sources").unwrap();
+        assert!(s.is_empty());
+
+        assert!(!KEYS.contains("secret_sources"));
+        let e = s.unset("nonsense").unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("`secret_sources`, no longer read, can still be unset"),
+            "{e}"
+        );
+        let e = s.set("nonsense", "x").unwrap_err();
+        assert!(e.to_string().contains(KEYS), "{e}");
+    }
 
     #[test]
     fn mailbox_settings_parse() {

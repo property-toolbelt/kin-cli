@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "kin",
   "display_name": "Kin Insurance (kin)",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Read-only access to your own Kin Insurance policies: coverage, deductibles, documents and payments, through the open-source kin CLI.",
   "long_description": "Ask Claude about your Kin Insurance policies: what is covered, the limits and deductibles, the premium, which documents exist, and what is due or was paid. Four read-only tools, kin_policies, kin_policy, kin_documents and kin_payments; nothing can pay a bill, change a policy or its coverage, file a claim or change anything at Kin. The extension asks for no password, only the kin profile (one Kin login) to act for: first install the kin CLI and, in a terminal, run `kin profiles add <NAME>` and `kin --profile <NAME> auth login`. That stores a session in kin's encrypted vault on this computer (its key is in your OS keychain), and the bundled kin reads it from there. It never signs in by itself, since each sign-in spends a one-time code; when the session lapses, run `kin --profile <NAME> auth login` again. Plan on that: each launch of Claude starts from the session last stored, which only kin commands advance. On macOS the first call asks for keychain access; choose Always Allow. What the tools return (policy numbers, the property address, coverage, premiums, your lender's name, document names, payments) goes to Claude as part of your conversation, and detailed results add applicants' names and the loan number. Unofficial; not affiliated with Kin Insurance.",
   "author": {

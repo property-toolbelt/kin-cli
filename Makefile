@@ -19,11 +19,14 @@ release:
 	$(CARGO) build --release
 	@$(SIGN)
 
+# `test-keys` gives the black-box tests their keychain in files, their own Kin, mailbox
+# and clock; a release has none of it.
 test:
-	$(CARGO) test
+	$(CARGO) test --features test-keys
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --features test-keys -- -D warnings
+	$(CARGO) clippy -- -D warnings
 
 fmt:
 	$(CARGO) fmt
@@ -61,6 +64,11 @@ smoke: build
 	@./target/debug/$(BIN) auth login --help >/dev/null
 	@./target/debug/$(BIN) profiles --help >/dev/null
 	@./target/debug/$(BIN) mcp --list-tools >/dev/null
+	@for v in KIN_TEST_KEYS KIN_TEST_PORTAL KIN_TEST_MAILBOX KIN_TEST_NOW; do \
+		if grep -aq "$$v" ./target/debug/$(BIN); then echo "the plain build holds $$v"; exit 1; fi; \
+	done
+	@set +e; HOME=$(CURDIR)/target/smoke/home XDG_CONFIG_HOME=$(CURDIR)/target/smoke/config \
+		./target/debug/$(BIN) policies list >/dev/null 2>&1; code=$$?; set -e; test $$code -eq 2
 	@echo "smoke ok"
 
 verify: fmt-check lint test smoke

@@ -9,8 +9,10 @@
   the keychain item `vault-key` of service `piekstra.kin`), or, for the
   profile that adopted the sign-in from before profiles, the keychain item
   `piekstra.kin` / the login email it always used. Or in 1Password, read
-  through `op` at the moment of use. Secrets enter via prompt, `--stdin`, `--from-env`, `--op`,
-  or `KIN_PASSWORD` — never a command-line argument, file, or log line.
+  through `op` by `auth login` or `auth set-credential`, which store it. Secrets enter via
+  prompt, `--stdin`, `--from-env` or `--op` — never a command-line argument, file, or log
+  line. Beside the password the bundle keeps what came of its last try (a random id of the
+  password, the reason and time of a try that did not sign in), never the password again.
   A one-time code may be passed as `--code` (it is spent on first use and
   useless without the parked session); `--code -` reads it from stdin.
 - **The config holds no secret, but it names accounts**:

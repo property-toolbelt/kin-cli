@@ -3,7 +3,70 @@
 All notable changes to `kin` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
-## 0.4.0 — unreleased
+## 0.5.0 — unreleased
+
+A stored password Kin did not take is not sent again until a person acts, and a run nobody
+watches has Kin send a code only when a mailbox reads it. Up to now every command whose
+session had lapsed sent the stored password again, refused or not, and asked Kin for a code.
+
+**Breaking**
+
+- **Without a terminal and with no `mailbox`, a lapsed session sends nothing**: exit 3,
+  reason `password_needs_person`, naming `auth login` and `config set mailbox`. So does `auth
+  login --non-interactive` with no mailbox. Up to now it sent the password and had a code
+  sent nobody would read. With a mailbox (`gro:<gro profile>`, email channel), kin signs in by
+  itself as before; `config unset mailbox` stops that.
+- **A sign-in sends the stored password alone.** `$KIN_PASSWORD` is no longer read, and no
+  sign-in reads 1Password: `auth login` and `auth set-credential` fetch the password (`--op`,
+  `op_ref`, `--stdin`, `--from-env`, the prompt) and store it. `secret_sources` is no longer
+  read; `config set secret_sources` is refused, `config unset` removes it.
+- `auth login` with a password given over a stored one needs `--overwrite`; without it, exit 2
+  and nothing is sent. With a try on record that did not sign in it sends nothing either.
+- Callers that pass no `--profile` stop with exit 2 as in 0.4.0: the kin-cli plugin's `kin mcp`
+  and cli-mcp's `kin_cli` when the model gives no profile.
+
+**The stored password**
+
+- What came of each try is kept in the bundle beside it. A refused password
+  (`password_refused`) or a locked account (`account_locked`) stops every later command before it
+  sends anything. A try with no answer (`password_outcome_unknown`) allows one more after 15
+  minutes, then none. The sign-in form is posted once, never retried. `auth status` shows
+  `password_block`.
+- A run without a person asks Kin for no new code while one it asked for is still waiting (exit
+  3, `code_waiting`); with a mailbox it first waits up to two minutes for the run that asked for
+  the code to sign in, and uses that sign-in. When the mailbox gives no code twice, sign-ins without a person stop
+  (`password_needs_person`) until `auth retry` or a new password.
+- Two commands that find the session lapsed at once send the password once.
+
+**New**
+
+- `auth retry` (`auth-retry/v1`) sends the stored password once more after a try that did not
+  sign in, after asking. With nothing on record it says so and asks nothing.
+- `auth key` (`auth-key/v1`) reads every keychain item the profile needs.
+- `auth reset` (`auth-reset/v1`) removes every entry of the vault and its key, and the keychain
+  items of the sign-ins adopted from before profiles, for a key that is lost.
+- **A command that nobody watches no longer waits for ever for the keychain.** Without a
+  terminal it ends after 60 seconds with exit 3 (`key_not_read`). Do not run it again at once,
+  since each run raises another dialog: answer the dialog, or run `kin --profile <NAME> auth
+  key` at the screen. `KIN_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none.
+- A missing, unknown or malformed `--profile` has a reason in the JSON error:
+  `profile_required`, `profile_unknown`, `profile_invalid`. Exit 2.
+- cli-common v0.57.0, up from v0.56.0.
+
+### Rolling back to 0.4.0
+
+1. With this release, run `kin --profile <NAME> auth status`. If it shows a `password_block`,
+   store the right password first (`auth login --overwrite`): 0.4.0 keeps no record, and would
+   send the refused one on every lapsed session.
+2. Install 0.4.0 (its release tarball, or `cargo install --locked --git
+   https://github.com/property-toolbelt/kin-cli --tag v0.4.0`). It reads the bundles and the
+   config as they are; the record in a bundle is dropped the first time 0.4.0 writes it.
+3. A `secret_sources` that 0.5.0 refused to set is as 0.4.0 left it.
+
+**Way back to 0.5.0**: install it. A bundle 0.4.0 wrote has no record, so the next sign-in is
+its first try.
+
+## 0.4.0 — 2026-12-12
 
 A renamed profile keeps its sign-in where it is. No new sign-in is needed, and no keychain
 item is renamed.
