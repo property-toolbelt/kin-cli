@@ -116,6 +116,30 @@ jobs:
             mkdir -p "bin/$t"
             cp "target/$t/release/$exe" "bin/$t/"
           done
+      # A binary that builds and then fails at startup is not published. The
+      # shipped binary has no tests' key store, portal, mailbox or clock (the
+      # cargo feature `test-keys` is off), so this runs only what exits before
+      # any key is read: an account command without --profile is exit 2. The
+      # x86_64 macOS slice cannot run on the arm64 runner.
+      - name: Run what this runner can run
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) b=target/aarch64-apple-darwin/release/kin ;;
+            Windows) b=target/x86_64-pc-windows-msvc/release/kin.exe ;;
+            *) b=target/x86_64-unknown-linux-gnu/release/kin ;;
+          esac
+          for v in KIN_TEST_KEYS KIN_TEST_PORTAL KIN_TEST_MAILBOX KIN_TEST_NOW; do
+            if grep -aq "$v" "$b"; then echo "::error::the shipped binary holds $v"; exit 1; fi
+          done
+          "$b" --version
+          "$b" info > /dev/null
+          XDG_CONFIG_HOME="$(mktemp -d)"
+          HOME="$XDG_CONFIG_HOME/home"
+          USERPROFILE="$HOME"
+          export HOME XDG_CONFIG_HOME USERPROFILE
+          set +e; "$b" policies list --json > /dev/null 2>&1; code=$?; set -e
+          test "$code" -eq 2
       # Claude Desktop picks a binary by OS, not by CPU, so the .mcpb carries
       # one universal macOS binary.
       - name: Universal macOS binary

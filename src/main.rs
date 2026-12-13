@@ -7,17 +7,20 @@ use std::sync::OnceLock;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
+use pk_cli_auth::key::{self, KeyArgs};
 use pk_cli_auth::otp::CodeArgs;
+use pk_cli_auth::password_guard::{RetryArgs, RetryDone, Sender, Why};
 use pk_cli_auth::profile::Slot;
 use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::reset::{Reset, ResetArgs};
 use pk_cli_auth::{AuthMethod, AuthStatus, LoginArgs, LogoutArgs, SetCredentialArgs};
 use pk_cli_config::profile::command::ProfilesCommand;
 use pk_cli_config::profile::{ProfileArg, ProfileName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
-use pk_cli_core::{output, resolve, CliError, CommonArgs, Paged, RangeArgs};
+use pk_cli_core::{output, resolve, CliError, CommonArgs, Paged, RangeArgs, Reason};
 use pk_cli_documents::{fs_safe, verify_download, Document, DownloadBatch, SavedDocument};
-use pk_cli_secrets::{CredentialStore, OnePassword, OpArgs, Secret, SecretSourceArgs};
+use pk_cli_secrets::{OnePassword, OpArgs, SecretSourceArgs};
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
 
 use kin::bundle::{self, BundleStore, Guarded, Store};
@@ -85,8 +88,19 @@ enum AuthCmd {
     /// settings, and the `kin mcp --http` bearer token. A running `kin mcp` of
     /// the profile must be started again after it.
     Logout(LogoutArgs),
-    /// Store the password without signing in (rotation / headless setup).
+    /// Store the password without signing in (rotation / headless setup); nothing is
+    /// sent, and the next sign-in is its first try.
     SetCredential(SetCredentialArgs),
+    /// Send the stored password once more, after a try that did not sign in stopped
+    /// every command from doing so (auth-retry/v1). Asks first. Kin then sends a code.
+    Retry(RetryArgs),
+    /// Read every keychain item this profile's commands can need, and say what the
+    /// keychain did (auth-key/v1). Run it at the screen after an update and answer each
+    /// dialog with Always Allow, so that none is left for a run nobody watches.
+    Key(KeyArgs),
+    /// Remove every entry of the vault and its key, of every profile, and the keychain
+    /// items of sign-ins from before profiles (auth-reset/v1): for a key that is lost.
+    Reset(ResetArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -211,14 +225,13 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     let store = ConfigStore::new(BIN);
     match &cli.command {
         Command::Profiles(cmd) => {
-            let keychain = CredentialStore::for_binary(BIN);
-            let vault = pk_cli_auth::vault::Vault::for_binary(BIN)?;
+            let creds = Store::for_binary(BIN)?;
             pk_cli_config::profile::command::run(
                 cmd,
                 &kin::profiles::Host {
                     config: &store,
-                    keychain: &keychain,
-                    vault: &vault,
+                    keychain: &*creds.keychain,
+                    vault: &creds.vault,
                     lock: &|| RefreshLock::for_binary(BIN),
                     quiet: cli.common.quiet,
                 },
@@ -235,6 +248,31 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 );
             }
             Ok(())
+        }
+        Command::Auth(AuthCmd::Reset(args)) => {
+            let creds = Store::for_binary(BIN)?;
+            let lock = RefreshLock::for_binary(BIN)?;
+            let profiles = || Ok(store.load::<Config>()?.profiles);
+            // The keychain items of the sign-ins adopted from before profiles: their
+            // record of the last try is in them, and goes with them.
+            let items = || -> Result<usize, CliError> {
+                let profiles = store.load::<Config>()?.profiles;
+                let mut removed = 0;
+                for name in profiles.names() {
+                    if let Some(account) = profiles.legacy_credential(name) {
+                        removed += usize::from(creds.keychain.delete(account)?);
+                    }
+                }
+                Ok(removed)
+            };
+            Reset::new(BIN, "Kin", &creds.vault, &lock)
+                .profiles(&profiles)
+                .also(
+                    "the keychain items of the sign-ins from before profiles: store each \
+                     password again with `kin --profile <NAME> auth login --overwrite`",
+                    &items,
+                )
+                .run(args, &cli.common)
         }
         Command::Auth(cmd) => auth(cli, cmd, &store),
         Command::Config(cmd) => config_cmd(cli, cmd, &store),
@@ -390,11 +428,30 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let account = session::account(&p.settings, &name, None)?;
             let creds = guarded(store, &p)?;
             creds.store.before_signin(&p.slot)?;
-            let c = ctx(cli, &p, store, &creds, account);
+            let mut c = ctx(cli, &p, store, &creds, account);
+            if args.login.non_interactive {
+                c.interactive = false;
+            }
 
             if let Some(code) = code {
-                let jar = session::login(&c, None, Some(&code))?;
+                // A person's step: the code goes to the login it was sent for.
+                let jar = session::login(&c, Some(&code), Sender::Run, true)?;
                 return finish_login(cli, &c, jar);
+            }
+            // Without a person or a mailbox nobody can read the code Kin would send.
+            if args.login.non_interactive && !session::reads_codes(&p.settings) {
+                return Err(CliError::Auth(
+                    "a sign-in has Kin send a code, which nobody would read here: with \
+                     --non-interactive and no mailbox, nothing was sent"
+                        .into(),
+                )
+                .because(Reason::PasswordNeedsPerson)
+                .with_remedy(format!(
+                    "run `{} auth login` at a terminal, or set a mailbox with `{} config set \
+                     mailbox gro:<gro profile>`",
+                    c.command(),
+                    c.command()
+                )));
             }
 
             // Only this login's: a profile whose username changed does not
@@ -405,8 +462,16 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let explicit = args.login.source.stdin
                 || args.login.source.from_env.is_some()
                 || args.op.op.is_some();
-            let password = match stored {
-                Some(pw) if !explicit && !args.login.overwrite => Secret::new(pw),
+            // A password given again over a stored one would start without the stored
+            // one's record: a script that pipes in a refused password on every run
+            // would send it every time.
+            if explicit && stored.is_some() && !args.login.overwrite {
+                return Err(CliError::Usage(
+                    "a password is already stored; pass --overwrite to replace it".into(),
+                ));
+            }
+            match stored {
+                Some(_) if !explicit && !args.login.overwrite => {}
                 _ => {
                     let op = match (&args.op.op, &p.settings.op_ref) {
                         (None, Some(r)) if !explicit => OpArgs::reference(r.clone()),
@@ -420,16 +485,26 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                             .read_with_op(&op, &OnePassword::new(), prompt)?;
                     let keep = secret.expose().to_string();
                     bundle::store_password(&creds, &c.slot, &c.account, keep)?;
-                    secret
                 }
-            };
+            }
             if args.login.no_verify {
                 if !cli.common.quiet {
-                    eprintln!("password stored; not signed in (--no-verify)");
+                    eprintln!("password stored; nothing was sent (--no-verify)");
                 }
                 return Ok(());
             }
-            let jar = session::login(&c, Some(password), None)?;
+            // A password whose last try did not sign in is not sent, unless a person asks
+            // for the code that one asked for.
+            let record =
+                bundle::load(&creds, &c.slot, &c.account)?.and_then(|b| b.guard.record().cloned());
+            let sender = match &record {
+                Some(block) if block.why == Why::NeedsPerson && !args.login.non_interactive => {
+                    Sender::Person(block)
+                }
+                Some(block) => return Err(session::blocked(&c, block)),
+                None => Sender::Run,
+            };
+            let jar = session::login(&c, None, sender, !args.login.non_interactive)?;
             finish_login(cli, &c, jar)
         }
         AuthCmd::Status(args) => {
@@ -437,9 +512,15 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let account = p.settings.username.clone();
             let mut status = AuthStatus::new(true, false, AuthMethod::Password);
             status.username = account.clone();
+            let mut record = None;
             if let Some(account) = account {
                 let creds = guarded(store, &p)?;
                 let b = bundle::load(&creds, &p.slot, &account)?.unwrap_or_default();
+                record = b.guard.record().cloned();
+                if let (Some(block), false) = (&record, cli.common.quiet) {
+                    let c = ctx(cli, &p, store, &creds, account.clone());
+                    eprintln!("{}", session::blocked(&c, block));
+                }
                 status.credential_in_keychain = Some(b.password.is_some());
                 status.authenticated = b.has_session();
                 if b.parked.is_some() && !cli.common.quiet {
@@ -466,12 +547,103 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     }
                 }
             }
-            status.emit(cli.common.json);
+            match (cli.common.json, &record) {
+                (true, Some(block)) => {
+                    let mut v = status.to_json();
+                    v["password_block"] = serde_json::to_value(block.status())
+                        .map_err(|e| CliError::Other(format!("encoding the status: {e}")))?;
+                    output::json(&v);
+                }
+                _ => status.emit(cli.common.json),
+            }
             Ok(())
         }
+        AuthCmd::Retry(args) => {
+            let p = profile(cli, store)?;
+            let account = session::account(&p.settings, &p.name, None)?;
+            let creds = guarded(store, &p)?;
+            let c = ctx(cli, &p, store, &creds, account);
+            let stored = bundle::load(&creds, &c.slot, &c.account)?.unwrap_or_default();
+            let Some(block) = stored.guard.record().cloned() else {
+                let done = RetryDone::nothing(stored.has_session(), None);
+                if cli.common.json {
+                    output::json(&serde_json::to_value(&done).unwrap_or_default());
+                } else if !cli.common.quiet {
+                    eprintln!("nothing to retry: no failed try holds back the stored password");
+                }
+                return Ok(());
+            };
+            // Only on the path that sends: with nothing on record this asks nothing.
+            pk_cli_core::confirm::require_confirmable(
+                args.force,
+                cli.common.interactive(),
+                "send the stored password once more",
+            )?;
+            pk_cli_core::confirm::confirm(
+                args.force,
+                &format!(
+                    "The password was sent on {} and Kin {}. Send it once more? Kin then sends a \
+                     code. Failed sign-ins can lock the account",
+                    block.at,
+                    block.why.said()
+                ),
+            )?;
+            let jar = session::login(&c, None, Sender::Person(&block), true)?;
+            bundle::update(c.store, &c.slot, &c.account, |b| b.jar = Some(jar))?;
+            if cli.common.json {
+                output::json(&serde_json::to_value(RetryDone::new(None)).unwrap_or_default());
+            } else if !cli.common.quiet {
+                eprintln!("signed in to Kin as {}; session stored", c.account);
+            }
+            Ok(())
+        }
+        AuthCmd::Key(args) => {
+            let p = profile(cli, store)?;
+            let creds = Store::for_binary(BIN)?;
+            let command = format!("{BIN} --profile {} auth key", p.name);
+            let mut checks = vec![creds.vault.check_key(args)?];
+            if let (Slot::Keychain(account), None) = (&p.slot, checks[0].failure()) {
+                checks.push(key::check_item(&creds.keychain, account, args, |_| Ok(()))?);
+            }
+            let checks: Vec<_> = checks.into_iter().map(|c| c.in_command(&command)).collect();
+            let failed = checks.iter().find(|c| c.failure().is_some());
+            if cli.common.json {
+                let mut v = failed.unwrap_or(&checks[0]).to_json();
+                v["items"] = serde_json::Value::Array(
+                    checks
+                        .iter()
+                        .map(|c| {
+                            let mut item = c.to_json();
+                            if let Some(item) = item.as_object_mut() {
+                                item.retain(|k, _| {
+                                    ["account", "read", "outcome", "dialog_needed", "grant"]
+                                        .contains(&k.as_str())
+                                });
+                            }
+                            item
+                        })
+                        .collect(),
+                );
+                output::json(&v);
+            } else {
+                for c in &checks {
+                    c.render();
+                }
+            }
+            match failed.and_then(key::KeyCheck::failure) {
+                Some(e) => {
+                    if !cli.common.json {
+                        eprintln!("error: {e}");
+                    }
+                    // The document is out; an error returned would print another.
+                    std::process::exit(e.exit_code())
+                }
+                None => Ok(()),
+            }
+        }
+        AuthCmd::Reset(_) => unreachable!("needs no profile"),
         AuthCmd::Logout(args) => {
             let p = profile(cli, store)?;
-            let keychain = CredentialStore::for_binary(BIN);
             let account = p.settings.username.clone();
             if account.is_none() && !args.forget {
                 if !cli.common.quiet {
@@ -509,7 +681,13 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     // server read the token at its start and keeps it in
                     // memory, and the variable is beyond this command: the
                     // message says what those take.
-                    Ok((said, keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?))
+                    Ok((
+                        said,
+                        creds
+                            .store
+                            .keychain
+                            .delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT)?,
+                    ))
                 })?;
                 token_removed = Some(removed);
                 said

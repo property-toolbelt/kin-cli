@@ -94,14 +94,28 @@ started without one is a usage error naming the flag and the profiles.
 Login is password plus a one-time code (email or text). The flow is
 `pk_cli_auth::otp::OtpLogin`; `KinLogin` supplies the two provider steps.
 
-- The password resolves through `SecretResolver`: `KIN_PASSWORD`, then the
-  profile's bundle, then 1Password (`op_ref`), in `secret_sources` order.
-  `auth login` stores the password it used in the bundle, so later
-  re-logins need no 1Password approval.
-- With `mailbox` set to `gro:<gro profile>`, the emailed code is read
-  through `gro --profile <gro profile>` and the login finishes unattended. Without it, the code is
-  prompted for on a TTY; otherwise the login is parked and the command exits
-  3 naming `kin --profile <NAME> auth login --code <CODE>`.
+- **One place sends the password:** `session::GuardedLogin::request_code`, under
+  the refresh lock, through `pk_cli_auth::password_guard::send_password`, with the
+  record in the bundle beside the password (`Bundle::guard`). `KinLogin::request`
+  judges the answer (the form again: refused, or locked; no answer after the
+  post or a 5xx but 502-504: unknown; no connection, no form, 400, 403, 404, 429,
+  502-504: untried) and posts the password once. Never add another path.
+- The password is the bundle's alone. `auth login` and `auth set-credential`
+  fetch it (prompt, `--stdin`, `--from-env`, `--op`, `op_ref`) and store it;
+  no sign-in reads `$KIN_PASSWORD` or 1Password.
+- With `mailbox` set to `gro:<gro profile>` (and the email channel), the emailed
+  code is read through `gro --profile <gro profile>` and a run without a
+  terminal signs in by itself. Without a mailbox such a run sends nothing (exit
+  3), nor does `auth login --non-interactive`. At a terminal the code is
+  prompted for; else the login is parked and the command exits 3 naming `kin
+  --profile <NAME> auth login --code <CODE>`.
+- A run without a person requests no new code while a parked one is fresh
+  (`code_waiting`). A code it asked for that the mailbox did not give counts in
+  `Bundle::codes_missed`; the second records `password_needs_person`.
+- Tests: the feature `test-keys` gives `tests/sign_in.rs` a keychain in files
+  (`KIN_TEST_KEYS`), a Kin on 127.0.0.1 (`KIN_TEST_PORTAL`, and no other host),
+  a mailbox file (`KIN_TEST_MAILBOX`) and a clock (`KIN_TEST_NOW`). A release has
+  none of them; `make smoke` and the release job check.
 - Plain `gro` is a usage error, at `config set` and at login (before the
   keychain): gro has no default profile, so it names no mailbox. The error
   names `gro:<profile>` and `gro profiles list`. `session::mailbox` builds

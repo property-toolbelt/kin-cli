@@ -257,7 +257,7 @@ fn signed_in(answer: Answer) -> (KinTools<LivePortal<Vault_>>, Stub, Vault_) {
                 account: Some(ACCOUNT.into()),
                 password: Some(PASSWORD.into()),
                 jar: Some(jar_of(STORED)),
-                parked: None,
+                ..Bundle::default()
             },
         )
         .unwrap();

@@ -7,6 +7,7 @@
 //! Cookies come from [`Jar`], so the session survives between runs.
 
 use pk_cli_auth::otp::{CodeSent, OtpCode, OtpTransport};
+use pk_cli_auth::password_guard::{Unsigned, Why};
 use pk_cli_core::CliError;
 use pk_cli_secrets::Secret;
 use reqwest::blocking::{Client, RequestBuilder};
@@ -98,6 +99,10 @@ pub struct Http {
 
 impl Http {
     pub fn new(jar: Jar, verbose: bool) -> Result<Self, CliError> {
+        #[cfg(feature = "test-keys")]
+        if let Some(base) = crate::bundle::test_portal()? {
+            return Self::at(&base, jar, verbose);
+        }
         Self::at(BASE, jar, verbose)
     }
 
@@ -127,13 +132,25 @@ impl Http {
     }
 
     fn send(&mut self, method: &str, rb: RequestBuilder, url: &str) -> Result<Page, CliError> {
+        self.sent(method, rb, url).map_err(|(e, _)| e)
+    }
+
+    /// [`send`](Self::send), saying with an error whether the request reached the
+    /// server: `false` for no connection, or a request that could not be built.
+    fn sent(
+        &mut self,
+        method: &str,
+        rb: RequestBuilder,
+        url: &str,
+    ) -> Result<Page, (CliError, bool)> {
         let rb = match (self.is_portal(url), self.jar.header()) {
             (true, Some(cookie)) => rb.header(COOKIE, cookie),
             _ => rb,
         };
-        let resp = rb
-            .send()
-            .map_err(|e| upstream(&format!("{method} {}", path_of(url)), e))?;
+        let resp = rb.send().map_err(|e| {
+            let reached = !(e.is_connect() || e.is_builder());
+            (upstream(&format!("{method} {}", path_of(url)), e), reached)
+        })?;
         if self.is_portal(url) {
             self.jar.absorb(resp.headers());
         }
@@ -145,7 +162,7 @@ impl Http {
             .map(|l| absolute_at(&self.base, l));
         let body = resp
             .text()
-            .map_err(|e| upstream(&format!("reading {}", path_of(url)), e))?;
+            .map_err(|e| (upstream(&format!("reading {}", path_of(url)), e), true))?;
         if self.verbose {
             eprintln!("{method} {} -> {status}", path_of(url));
         }
@@ -162,6 +179,18 @@ impl Http {
         let url = absolute_at(&self.base, path);
         let rb = self.client.get(&url);
         self.send("GET", rb, &url)
+    }
+
+    /// One form POST that carries a password, redirects not followed. An error says
+    /// whether the request reached Kin, which may then have counted the password.
+    pub fn post_password(
+        &mut self,
+        path: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<Page, (CliError, bool)> {
+        let url = absolute_at(&self.base, path);
+        let rb = self.client.post(&url).form(fields);
+        self.sent("POST", rb, &url)
     }
 
     /// One form POST, redirects not followed.
@@ -307,39 +336,81 @@ impl KinLogin {
     }
 }
 
-impl OtpTransport for KinLogin {
-    type Session = Jar;
-
-    fn request_code(&self) -> Result<CodeSent, CliError> {
+impl KinLogin {
+    /// Sign in with the password and have Kin send a code; what an answer that is no
+    /// code says of the password ([`Unsigned`]). The password is posted once.
+    ///
+    /// - The sign-in form again: refused, or locked when Kin's message says so.
+    /// - No sign-in page or form, no connection, or an error status that judges
+    ///   nothing (400, 403, 404, 429, 502, 503, 504): not tried.
+    /// - A post that reached Kin with no readable answer, or another error status:
+    ///   its outcome is unknown.
+    /// - Anything after Kin moved on to the code: the password was taken.
+    pub fn request(&self) -> Result<CodeSent, Unsigned> {
         let password = self.password.as_ref().ok_or_else(|| {
-            CliError::Auth(format!(
+            Unsigned::untried(CliError::Auth(format!(
                 "no Kin password available; run `{} auth login`",
                 self.command
+            )))
+        })?;
+        let mut http = Http::new(Jar::new(), self.verbose).map_err(Unsigned::untried)?;
+
+        let page = http.get("/users/sign_in").map_err(Unsigned::untried)?;
+        let token = parse::form_token(&page.body, "/users/sign_in").ok_or_else(|| {
+            Unsigned::untried(CliError::Upstream(
+                "the Kin sign-in page has no login form (page changed?)".into(),
             ))
         })?;
-        let mut http = Http::new(Jar::new(), self.verbose)?;
-
-        let page = http.get("/users/sign_in")?;
-        let token = parse::form_token(&page.body, "/users/sign_in").ok_or_else(|| {
-            CliError::Upstream("the Kin sign-in page has no login form (page changed?)".into())
-        })?;
-        let page = http.post_form(
-            "/users/sign_in",
-            &[
-                ("authenticity_token", &token),
-                ("user[email]", &self.email),
-                ("user[password]", password.expose()),
-                ("user[remember_me]", "0"),
-                ("commit", "Log in"),
-            ],
-        )?;
+        let unknown = |e: CliError| {
+            let why = Why::OutcomeUnknown;
+            Unsigned::because(why, e.because(why.reason()))
+        };
+        let page = http
+            .post_password(
+                "/users/sign_in",
+                &[
+                    ("authenticity_token", &token),
+                    ("user[email]", &self.email),
+                    ("user[password]", password.expose()),
+                    ("user[remember_me]", "0"),
+                    ("commit", "Log in"),
+                ],
+            )
+            .map_err(|(e, reached)| match reached {
+                true => unknown(e),
+                false => Unsigned::untried(e),
+            })?;
+        if page.status >= 400 {
+            let e = CliError::Upstream(format!(
+                "Kin answered the sign-in with HTTP {}",
+                page.status
+            ));
+            return Err(match page.status {
+                400 | 403 | 404 | 429 | 502 | 503 | 504 => Unsigned::untried(e),
+                _ => unknown(e),
+            });
+        }
         if page.location.is_none() && parse::is_login_page(&page.body) {
             let why = parse::form_error(&page.body).unwrap_or_default();
-            return Err(CliError::Auth(format!(
-                "Kin rejected the email or password{}{why}",
-                if why.is_empty() { "" } else { ": " }
-            )));
+            let judged = match why.to_lowercase().contains("lock") {
+                true => Why::Locked,
+                false => Why::Refused,
+            };
+            return Err(Unsigned::because(
+                judged,
+                CliError::Auth(format!(
+                    "Kin rejected the email or password{}{why}",
+                    if why.is_empty() { "" } else { ": " }
+                ))
+                .because(judged.reason()),
+            ));
         }
+        // Kin took the password. What fails from here on says nothing against it.
+        self.after_password(http, page).map_err(Unsigned::untried)
+    }
+
+    /// The code step, once Kin took the password: ask for the code over the channel.
+    fn after_password(&self, mut http: Http, page: Page) -> Result<CodeSent, CliError> {
         if page
             .location
             .as_deref()
@@ -397,6 +468,15 @@ impl OtpTransport for KinLogin {
         sent.channel = Some(self.channel.clone());
         sent.sent_to_hint = parse::query_param(&verify_url, "otp_contact");
         Ok(sent)
+    }
+}
+
+impl OtpTransport for KinLogin {
+    type Session = Jar;
+
+    /// Without the guard: `session::GuardedLogin` is what the login uses.
+    fn request_code(&self) -> Result<CodeSent, CliError> {
+        self.request().map_err(|u| u.error)
     }
 
     fn redeem(&self, in_flight: &str, code: &OtpCode) -> Result<Jar, CliError> {

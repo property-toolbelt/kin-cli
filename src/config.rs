@@ -15,7 +15,7 @@ use pk_cli_core::CliError;
 use pk_cli_secrets::{OpRef, SourceOrder};
 use serde::{Deserialize, Serialize};
 
-pub const KEYS: &str = "username, policy, otp_channel, mailbox, op_ref, secret_sources";
+pub const KEYS: &str = "username, policy, otp_channel, mailbox, op_ref";
 
 /// One login's settings.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,10 +33,13 @@ pub struct Settings {
     /// Gmail), or `none` (default: prompt, or `--code`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<String>,
-    /// Where 1Password keeps the Kin password (`op://vault/item/field`).
+    /// Where 1Password keeps the Kin password (`op://vault/item/field`), which `auth
+    /// login` and `auth set-credential` fetch and store. No sign-in reads 1Password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_ref: Option<OpRef>,
-    /// Password source order, e.g. `op,keychain` (default `env,keychain,op`).
+    /// The password source order of releases before 0.5.0, no longer read: a sign-in
+    /// sends the stored password alone. Kept so a config that has it still reads, and
+    /// `config unset` removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_sources: Option<SourceOrder>,
 }
@@ -69,7 +72,13 @@ impl Settings {
                 self.mailbox = Some(value.to_string());
             }
             "op_ref" => self.op_ref = Some(value.parse().map_err(CliError::Usage)?),
-            "secret_sources" => self.secret_sources = Some(value.parse().map_err(CliError::Usage)?),
+            "secret_sources" => {
+                return Err(CliError::Usage(
+                    "secret_sources is no longer read: a sign-in sends the stored password \
+                     alone; `auth login --op` or `op_ref` store it from 1Password"
+                        .into(),
+                ))
+            }
             other => return Err(unknown_key(other)),
         }
         Ok(())
