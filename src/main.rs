@@ -133,9 +133,10 @@ enum ConfigCmd {
     /// Show a profile's effective settings (--profile), or the whole file.
     Show,
     /// Set one of the profile's keys (username, policy, otp_channel, mailbox
-    /// (`none` or `gro:<gro profile>`), op_ref, secret_sources).
+    /// (`none` or `gro:<gro profile>`), op_ref).
     Set { key: String, value: String },
-    /// Remove one of the profile's keys.
+    /// Remove one of the profile's keys; also `secret_sources`, which releases before
+    /// 0.5.0 read and which can now only be removed.
     Unset { key: String },
 }
 
@@ -219,6 +220,18 @@ fn main() {
     if let Err(e) = run(&cli).map_err(|e| bundle::with_commands(e, &command(), &vault)) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
+    if let Some(code) = EXIT_CODE.get() {
+        std::process::exit(*code);
+    }
+}
+
+/// The exit code of a command that printed its own failure (`auth key`), set before
+/// `run` returns, so it ends with every lock and guard dropped.
+static EXIT_CODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+/// A JSON answer as a value, or an error, never `null` in its place.
+fn encoded(answer: &impl serde::Serialize) -> Result<serde_json::Value, CliError> {
+    serde_json::to_value(answer).map_err(|e| CliError::Other(format!("encoding the answer: {e}")))
 }
 
 fn run(cli: &Cli) -> Result<(), CliError> {
@@ -567,7 +580,7 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
             let Some(block) = stored.guard.record().cloned() else {
                 let done = RetryDone::nothing(stored.has_session(), None);
                 if cli.common.json {
-                    output::json(&serde_json::to_value(&done).unwrap_or_default());
+                    output::json(&encoded(&done)?);
                 } else if !cli.common.quiet {
                     eprintln!("nothing to retry: no failed try holds back the stored password");
                 }
@@ -589,9 +602,9 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                 ),
             )?;
             let jar = session::login(&c, None, Sender::Person(&block), true)?;
-            bundle::update(c.store, &c.slot, &c.account, |b| b.jar = Some(jar))?;
+            bundle::update(c.store, &c.slot, &c.account, |b| b.signed_in(jar))?;
             if cli.common.json {
-                output::json(&serde_json::to_value(RetryDone::new(None)).unwrap_or_default());
+                output::json(&encoded(&RetryDone::new(None))?);
             } else if !cli.common.quiet {
                 eprintln!("signed in to Kin as {}; session stored", c.account);
             }
@@ -635,8 +648,10 @@ fn auth(cli: &Cli, cmd: &AuthCmd, store: &ConfigStore) -> Result<(), CliError> {
                     if !cli.common.json {
                         eprintln!("error: {e}");
                     }
-                    // The document is out; an error returned would print another.
-                    std::process::exit(e.exit_code())
+                    // The document is out; an error returned would print another. `main`
+                    // exits with this code once every lock and guard here is dropped.
+                    let _ = EXIT_CODE.set(e.exit_code());
+                    Ok(())
                 }
                 None => Ok(()),
             }
@@ -758,7 +773,7 @@ fn check_from_env(source: &SecretSourceArgs) -> Result<(), CliError> {
 }
 
 fn finish_login(cli: &Cli, c: &Ctx, jar: Jar) -> Result<(), CliError> {
-    bundle::update(c.store, &c.slot, &c.account, |b| b.jar = Some(jar))?;
+    bundle::update(c.store, &c.slot, &c.account, |b| b.signed_in(jar))?;
     let mut status = AuthStatus::new(true, true, AuthMethod::Password);
     status.username = Some(c.account.clone());
     status.credential_in_keychain = Some(

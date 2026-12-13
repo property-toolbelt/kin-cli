@@ -78,6 +78,25 @@ never from layout classes.
 - **A failed password post answered 401** (observed with an empty password),
   not a re-rendered form. Repeated failures may lock the account, so a
   rejected password is never retried automatically.
+
+## What a sign-in answer says of the password
+
+`KinLogin::request` judges Kin's answer to `POST /users/sign_in`, and the password guard
+(`pk_cli_auth::password_guard`) records it. A record stops every later run from sending
+the stored password until `auth retry` or a new password.
+
+| Kin's answer | Judged | What happens next |
+|---|---|---|
+| No sign-in page, no login form on it, no connection before the post | not tried | nothing recorded |
+| 400, 403, 404, 429, 502, 503 or 504 to the post | not tried | nothing recorded: these come before Kin judges a password (a proxy, a rate limit, a gateway) |
+| Another status of 400 or above, or the connection lost after the post was sent | outcome unknown | one more try by itself after 15 minutes; after a second, none |
+| The sign-in form again, with no redirect, its message containing "lock" | locked | none until `auth retry` or a new password |
+| The sign-in form again, with no redirect, any other message | refused | none until a new password |
+| A redirect to `/users/one_time_password` | taken | whatever fails after it says nothing against the password |
+
+The "lock" wording is a guess: no locked Kin account has been seen, so a locked account
+may be reported as refused. The 401 above was seen with an empty password only. If Kin
+changes either, change `KinLogin::request` and this table together.
 - **The payments page embeds a live payment form** (Adyen, "Pay" submits
   immediately). `kin` is read-only and never posts to it.
 

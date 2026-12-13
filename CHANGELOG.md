@@ -33,7 +33,8 @@ session had lapsed sent the stored password again, refused or not, and asked Kin
   minutes, then none. The sign-in form is posted once, never retried. `auth status` shows
   `password_block`.
 - A run without a person asks Kin for no new code while one it asked for is still waiting (exit
-  3, `code_waiting`). When the mailbox gives no code twice, sign-ins without a person stop
+  3, `code_waiting`); with a mailbox it first waits up to two minutes for the run that asked for
+  the code to sign in, and uses that sign-in. When the mailbox gives no code twice, sign-ins without a person stop
   (`password_needs_person`) until `auth retry` or a new password.
 - Two commands that find the session lapsed at once send the password once.
 

@@ -311,8 +311,6 @@ struct InFlight {
 /// are the shared crate's.
 pub struct KinLogin {
     pub email: String,
-    /// `None` when only resuming a parked login with `--code`.
-    pub password: Option<Secret>,
     /// `email` or `text`.
     pub channel: String,
     pub verbose: bool,
@@ -336,6 +334,10 @@ impl KinLogin {
     }
 }
 
+/// What [`KinLogin::request`] takes to post the password. Its field is private to
+/// [`crate::session`], so only the guarded sign-in there can build one.
+pub struct GuardPermit(pub(crate) crate::session::Sealed);
+
 impl KinLogin {
     /// Sign in with the password and have Kin send a code; what an answer that is no
     /// code says of the password ([`Unsigned`]). The password is posted once.
@@ -346,13 +348,11 @@ impl KinLogin {
     /// - A post that reached Kin with no readable answer, or another error status:
     ///   its outcome is unknown.
     /// - Anything after Kin moved on to the code: the password was taken.
-    pub fn request(&self) -> Result<CodeSent, Unsigned> {
-        let password = self.password.as_ref().ok_or_else(|| {
-            Unsigned::untried(CliError::Auth(format!(
-                "no Kin password available; run `{} auth login`",
-                self.command
-            )))
-        })?;
+    ///
+    /// Only [`crate::session::GuardedLogin`] can call it: the [`GuardPermit`] it takes is
+    /// built there alone, inside the guard and its lock, so no other path can post the
+    /// password.
+    pub fn request(&self, password: &Secret, _: &GuardPermit) -> Result<CodeSent, Unsigned> {
         let mut http = Http::new(Jar::new(), self.verbose).map_err(Unsigned::untried)?;
 
         let page = http.get("/users/sign_in").map_err(Unsigned::untried)?;
@@ -474,9 +474,12 @@ impl KinLogin {
 impl OtpTransport for KinLogin {
     type Session = Jar;
 
-    /// Without the guard: `session::GuardedLogin` is what the login uses.
+    /// Refused: the password goes out only through `session::GuardedLogin`, which
+    /// records what came of it. This transport only finishes a parked login.
     fn request_code(&self) -> Result<CodeSent, CliError> {
-        self.request().map_err(|u| u.error)
+        Err(CliError::Other(
+            "a sign-in that sends the password goes through the password guard".into(),
+        ))
     }
 
     fn redeem(&self, in_flight: &str, code: &OtpCode) -> Result<Jar, CliError> {

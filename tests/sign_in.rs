@@ -429,6 +429,67 @@ fn a_code_that_never_arrives_is_asked_for_twice_at_most() {
     assert_eq!((kin.sent(), kin.codes()), (3, 3));
 }
 
+/// An answer that leaves the outcome unknown: one more try by itself after 15 minutes,
+/// and after a second unknown answer, none at any time.
+#[test]
+fn an_unknown_outcome_is_tried_once_more_after_the_pause_and_then_never() {
+    let (kin, _mail) = kin_with_mailbox(Answer::Hang);
+    let home = Home::new(&kin, true);
+    let t = 1_900_000_000;
+    let unknown = |code: i32| (code, "password_outcome_unknown".to_string());
+    assert_eq!(home.read_at(Some(t)), unknown(5));
+    assert_eq!(home.read_at(Some(t + 14 * 60)), unknown(3));
+    assert_eq!(kin.sent(), 1);
+    assert_eq!(home.read_at(Some(t + 16 * 60)), unknown(5));
+    assert_eq!(kin.sent(), 2);
+    for later in [t + 32 * 60, t + 400 * 86_400] {
+        assert_eq!(home.read_at(Some(later)), unknown(3));
+    }
+    assert_eq!((kin.sent(), kin.codes()), (2, 0));
+}
+
+/// A sign-in clears the count of missed codes: after it, the next code the mailbox
+/// misses is the first again, and only the one after that stops unattended sign-ins.
+#[test]
+fn a_sign_in_clears_the_count_of_missed_codes() {
+    let (kin, _mail) = kin_with_mailbox(Answer::Code);
+    let home = Home::new(&kin, true);
+    let t = 1_900_000_000;
+    kin.delivers(false);
+    assert_eq!(home.read_at(Some(t)), (3, "code_waiting".into()));
+    kin.delivers(true);
+    assert_eq!(home.read_at(Some(t + 30 * 60)), (0, String::new()));
+    assert_eq!((kin.sent(), kin.codes()), (2, 2));
+
+    kin.end_sessions();
+    kin.delivers(false);
+    assert_eq!(home.read_at(Some(t + 31 * 60)), (3, "code_waiting".into()));
+    assert_eq!(
+        home.read_at(Some(t + 62 * 60)),
+        (3, "password_needs_person".into())
+    );
+    assert_eq!((kin.sent(), kin.codes()), (4, 4));
+}
+
+/// A run that finds a code waiting, with a mailbox set, names the mailbox: the run that
+/// asked for the code reads it there.
+#[test]
+fn a_code_waiting_for_a_mailbox_names_the_mailbox() {
+    let (kin, _mail) = kin_with_mailbox(Answer::Code);
+    kin.delivers(false);
+    let home = Home::new(&kin, true);
+    let t = 1_900_000_000;
+    home.read_at(Some(t));
+    let out = home
+        .command(Some(t + 60))
+        .args(["--profile", "home", "policies", "list"])
+        .assert()
+        .code(3);
+    let said = text(&out);
+    assert!(said.contains("mailbox `gro:test`"), "{said}");
+    assert_eq!((kin.sent(), kin.codes()), (1, 1));
+}
+
 /// A refused password waits for a person: one more try, or another password; one
 /// given again without `--overwrite` sends nothing.
 #[test]

@@ -99,7 +99,9 @@ Login is password plus a one-time code (email or text). The flow is
   record in the bundle beside the password (`Bundle::guard`). `KinLogin::request`
   judges the answer (the form again: refused, or locked; no answer after the
   post or a 5xx but 502-504: unknown; no connection, no form, 400, 403, 404, 429,
-  502-504: untried) and posts the password once. Never add another path.
+  502-504: untried) and posts the password once. It takes a `GuardPermit`, which only
+  `session.rs` can build (its `Sealed` field is private there), so no other path
+  compiles; `KinLogin`'s own `request_code` refuses. The table is in `docs/api.md`.
 - The password is the bundle's alone. `auth login` and `auth set-credential`
   fetch it (prompt, `--stdin`, `--from-env`, `--op`, `op_ref`) and store it;
   no sign-in reads `$KIN_PASSWORD` or 1Password.
@@ -110,8 +112,11 @@ Login is password plus a one-time code (email or text). The flow is
   prompted for; else the login is parked and the command exits 3 naming `kin
   --profile <NAME> auth login --code <CODE>`.
 - A run without a person requests no new code while a parked one is fresh
-  (`code_waiting`). A code it asked for that the mailbox did not give counts in
-  `Bundle::codes_missed`; the second records `password_needs_person`.
+  (`code_waiting`). With a mailbox it first waits, up to two minutes, for the run
+  that asked for that code to sign in, and takes that session. A code it asked for
+  that the mailbox did not give counts in `Bundle::codes_missed`; the second records
+  `password_needs_person`. A sign-in clears the count in the write that stores its
+  session (`Bundle::signed_in`).
 - Tests: the feature `test-keys` gives `tests/sign_in.rs` a keychain in files
   (`KIN_TEST_KEYS`), a Kin on 127.0.0.1 (`KIN_TEST_PORTAL`, and no other host),
   a mailbox file (`KIN_TEST_MAILBOX`) and a clock (`KIN_TEST_NOW`). A release has

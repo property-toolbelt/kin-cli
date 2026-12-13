@@ -14,7 +14,7 @@
 
 use pk_cli_auth::otp::{
     Clock, CodeSent, CodeShape, GroMailbox, MailQuery, Mailbox, OtpCode, OtpLogin, OtpTransport,
-    ParkedLogin, DEFAULT_MAX_AGE_SECS,
+    ParkedLogin, Poll, DEFAULT_MAX_AGE_SECS,
 };
 use pk_cli_auth::password_guard::{send_password, PasswordBlock, Sender, Unsigned, Why};
 use pk_cli_auth::profile::Slot;
@@ -26,7 +26,7 @@ use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
 
 use crate::bundle::{self, Bundle, BundleStore, Guarded, ParkedView};
-use crate::client::{path_of, Http, KinLogin, Page};
+use crate::client::{path_of, GuardPermit, Http, KinLogin, Page};
 use crate::config::{parse_mailbox, Config, MailboxSetting, Settings};
 use crate::jar::Jar;
 use crate::parse::{self, Term};
@@ -170,6 +170,9 @@ pub fn reads_codes(cfg: &Settings) -> bool {
     configured && cfg.channel() == "email"
 }
 
+/// Built only here, inside the guard: what makes a [`GuardPermit`].
+pub struct Sealed(());
+
 /// The sign-in, as `OtpLogin` calls it: the password goes out here, through the
 /// guard, and the parked login is kept before the lock is let go.
 pub struct GuardedLogin<'a> {
@@ -181,6 +184,8 @@ pub struct GuardedLogin<'a> {
     pub new_code: bool,
     /// Set once this run asked Kin for a code.
     pub requested: std::cell::Cell<bool>,
+    /// When the code this run found waiting, and requested no other for, was sent.
+    pub found_waiting: std::cell::Cell<Option<u64>>,
 }
 
 impl OtpTransport for GuardedLogin<'_> {
@@ -197,6 +202,7 @@ impl OtpTransport for GuardedLogin<'_> {
                     .as_ref()
                     .filter(|p| !p.is_stale(now(), DEFAULT_MAX_AGE_SECS));
                 if let Some(parked) = waiting {
+                    self.found_waiting.set(Some(parked.issued_at));
                     return Err(code_waiting(ctx, parked));
                 }
             }
@@ -205,13 +211,7 @@ impl OtpTransport for GuardedLogin<'_> {
                     .because(Reason::NoCredential)
                     .with_remedy(format!("run `{} auth login`", ctx.command()))
             })?;
-            let login = KinLogin {
-                password: Some(Secret::new(password)),
-                email: self.inner.email.clone(),
-                channel: self.inner.channel.clone(),
-                verbose: self.inner.verbose,
-                command: self.inner.command.clone(),
-            };
+            let password = Secret::new(password);
             let sent = send_password(
                 &mut b,
                 |b| &mut b.guard,
@@ -219,7 +219,7 @@ impl OtpTransport for GuardedLogin<'_> {
                 self.sender,
                 |b| save_own(ctx, b),
                 |block| blocked(ctx, block),
-                |_| login.request(),
+                |_| self.inner.request(&password, &GuardPermit(Sealed(()))),
             )?;
             // Kept now, so a run that waited for the lock finds the code waiting.
             let mut parked = ParkedLogin::new(sent.in_flight.clone(), now());
@@ -250,17 +250,55 @@ fn save_own(ctx: &Ctx, b: &Bundle) -> Result<(), CliError> {
 fn code_waiting(ctx: &Ctx, parked: &ParkedLogin) -> CliError {
     let age = parked.age_secs(now());
     let left = DEFAULT_MAX_AGE_SECS.saturating_sub(age) / 60;
+    let command = ctx.command();
+    let remedy = match ctx.cfg.mailbox.as_deref().filter(|_| reads_codes(ctx.cfg)) {
+        Some(mailbox) => format!(
+            "the run that asked for it reads it from the mailbox `{mailbox}` and signs in: run \
+             this again in a minute; or enter the code with `{command} auth login --code <CODE>` \
+             within {left} minutes"
+        ),
+        None => format!(
+            "enter it with `{command} auth login --code <CODE>` within {left} minutes; a run \
+             after that may ask for a new one"
+        ),
+    };
     CliError::Auth(format!(
         "a code Kin sent {} minutes ago is still waiting, so no new one was requested and \
          nothing was sent",
         age / 60
     ))
     .because(CODE_WAITING)
-    .with_remedy(format!(
-        "enter it with `{} auth login --code <CODE>` within {left} minutes; a run after that \
-         may ask for a new one",
-        ctx.command()
-    ))
+    .with_remedy(remedy)
+}
+
+/// How long a run that found a code waiting, with a mailbox to read it, waits for the run
+/// that asked for it to sign in: that run's look through the mailbox (90 seconds), and
+/// the sign-in after it.
+const WAIT_FOR_OTHER_RUN: Poll = Poll {
+    attempts: 24,
+    interval: std::time::Duration::from_secs(5),
+};
+
+/// The session another run stored while this one waited, once the code it found waiting
+/// is used up: the parked login it saw is gone or replaced, and a session other than
+/// `before` is stored. `None` when that run's sign-in stored none, or not in time.
+pub fn sign_in_of_other_run(
+    load: &dyn Fn() -> Result<Option<Bundle>, CliError>,
+    before: Option<&Jar>,
+    issued_at: u64,
+    poll: Poll,
+    pause: &dyn Fn(std::time::Duration),
+) -> Result<Option<Jar>, CliError> {
+    for _ in 0..poll.attempts {
+        pause(poll.interval);
+        let b = load()?.unwrap_or_default();
+        let same_code = b.parked.as_ref().is_some_and(|p| p.issued_at == issued_at);
+        if same_code {
+            continue;
+        }
+        return Ok(b.jar.filter(|jar| Some(jar) != before));
+    }
+    Ok(None)
 }
 
 /// The error of a run that sends nothing, since of what came of an earlier try.
@@ -307,7 +345,6 @@ pub fn login(
     let channel = ctx.cfg.channel().to_string();
     let inner = KinLogin {
         email: ctx.account.clone(),
-        password: None,
         channel: channel.clone(),
         verbose: ctx.verbose,
         command: ctx.command(),
@@ -318,6 +355,12 @@ pub fn login(
         sender,
         new_code,
         requested: std::cell::Cell::new(false),
+        found_waiting: std::cell::Cell::new(None),
+    };
+    // The session there before this run, to tell a sign-in of another run from it.
+    let before = match code {
+        None => bundle::load(ctx.store, &ctx.slot, &ctx.account)?.and_then(|b| b.jar),
+        Some(_) => None,
     };
     let slot = ParkedView {
         store: ctx.store,
@@ -343,15 +386,38 @@ pub fn login(
         flow = flow.mailbox(mail.as_ref(), query);
     }
     let done = flow.login(code);
-    match &done {
-        Ok(_) => bundle::update(ctx.store, &ctx.slot, &ctx.account, |b| b.codes_missed = 0)?,
+    match (&done, transport.found_waiting.get()) {
         // A code this run asked for, by itself, that the mailbox did not give.
-        Err(e) if transport.requested.get() && !ctx.interactive && e.is_auth() => {
-            return Err(code_missed(ctx, e.clone()));
+        (Err(e), _) if transport.requested.get() && !ctx.interactive && e.is_auth() => {
+            Err(code_missed(ctx, e.clone()))
         }
-        Err(_) => {}
+        // Another run asked for the code waiting and reads it from the mailbox: its
+        // sign-in is this one's.
+        (Err(e), Some(issued_at)) if mail.is_some() && reads_codes(ctx.cfg) => {
+            let load = || bundle::load(ctx.store, &ctx.slot, &ctx.account);
+            let poll = wait_for_other_run();
+            ctx.note("a code another run asked for is waiting; waiting for that run to sign in");
+            match sign_in_of_other_run(&load, before.as_ref(), issued_at, poll, &|d| {
+                std::thread::sleep(d)
+            })? {
+                Some(jar) => Ok(jar),
+                None => Err(e.clone()),
+            }
+        }
+        _ => done,
     }
-    done
+}
+
+/// [`WAIT_FOR_OTHER_RUN`], or in a test build with a mailbox file, one look at once.
+fn wait_for_other_run() -> Poll {
+    #[cfg(feature = "test-keys")]
+    if matches!(test_mailbox::file(), Ok(Some(_))) {
+        return Poll {
+            attempts: 1,
+            interval: std::time::Duration::ZERO,
+        };
+    }
+    WAIT_FOR_OTHER_RUN
 }
 
 /// Count a code the mailbox did not give. The second stops unattended sign-ins, as a
@@ -480,7 +546,11 @@ pub struct Portal<'a> {
     /// a fresh session cookie even on the anonymous redirect to sign-in, so
     /// the jar alone cannot tell "lapsed" from "never signed in".
     had_session: bool,
+    /// Whether this command tried to sign in, which it does once.
     relogged: bool,
+    /// Whether that sign-in worked: its session is stored, and the count of missed
+    /// codes cleared in the same write.
+    signed_in: bool,
 }
 
 impl<'a> Portal<'a> {
@@ -493,6 +563,7 @@ impl<'a> Portal<'a> {
             had_session: jar.has_session(),
             http: Http::new(jar, ctx.verbose)?,
             relogged: false,
+            signed_in: false,
         })
     }
 
@@ -539,6 +610,7 @@ impl<'a> Portal<'a> {
             self.ctx.note("no stored Kin session; signing in");
         }
         self.http.jar = login(self.ctx, None, Sender::Run, self.ctx.interactive)?;
+        self.signed_in = true;
         self.save()
     }
 
@@ -561,7 +633,9 @@ impl<'a> Portal<'a> {
     pub fn save(&self) -> Result<(), CliError> {
         let jar = self.http.jar.clone();
         bundle::write_back(self.ctx.store, &self.ctx.slot, &self.ctx.account, |b| {
-            if self.relogged || b.jar.is_some() {
+            if self.signed_in {
+                b.signed_in(jar);
+            } else if b.jar.is_some() {
                 b.jar = Some(jar);
             }
         })
@@ -655,6 +729,67 @@ pub fn end(http: &mut Http) -> bool {
 mod tests {
     use super::*;
     use pk_cli_core::Reason;
+
+    /// What a run that found another run's code waiting reads, look by look.
+    fn waited(looks: Vec<Bundle>, before: Option<&Jar>) -> (Option<Jar>, usize) {
+        let looks = std::cell::RefCell::new(looks.into_iter());
+        let taken = std::cell::Cell::new(0);
+        let load = || {
+            taken.set(taken.get() + 1);
+            Ok(looks.borrow_mut().next())
+        };
+        let poll = Poll {
+            attempts: 5,
+            interval: std::time::Duration::ZERO,
+        };
+        let got = sign_in_of_other_run(&load, before, 100, poll, &|_| {}).unwrap();
+        (got, taken.get())
+    }
+
+    fn jar_of(value: &str) -> Jar {
+        let mut jar = Jar::new();
+        jar.set_cookie(&format!("{}={value}", crate::jar::SESSION_COOKIE));
+        jar
+    }
+
+    /// Two mailbox runs at once: the second takes the first one's sign-in, once the code
+    /// it found waiting is used up and a new session is stored; it stops at once when
+    /// that run stored none, and at the end of its looks when the code still waits.
+    #[test]
+    fn a_run_that_found_a_code_waiting_takes_the_sign_in_of_the_run_that_asked() {
+        let parked = |at: u64| Some(ParkedLogin::new("in-flight", at));
+        let old = jar_of("lapsed");
+        let waiting = Bundle {
+            jar: Some(old.clone()),
+            parked: parked(100),
+            ..Bundle::default()
+        };
+        let signed_in = Bundle {
+            jar: Some(jar_of("fresh")),
+            ..Bundle::default()
+        };
+        let (got, looks) = waited(vec![waiting.clone(), signed_in], Some(&old));
+        assert_eq!(got, Some(jar_of("fresh")));
+        assert_eq!(looks, 2);
+
+        // The other run's sign-in failed: the code is gone, the lapsed session stays.
+        let failed = Bundle {
+            jar: Some(old.clone()),
+            ..Bundle::default()
+        };
+        assert_eq!(waited(vec![failed], Some(&old)), (None, 1));
+
+        // Another run asked for a new code meanwhile: not a sign-in either.
+        let new_code = Bundle {
+            jar: Some(old.clone()),
+            parked: parked(200),
+            ..Bundle::default()
+        };
+        assert_eq!(waited(vec![new_code], Some(&old)), (None, 1));
+
+        // The code still waits after every look.
+        assert_eq!(waited(vec![waiting; 5], Some(&old)), (None, 5));
+    }
 
     /// Kin on a local port: the portal page it answers, and the sign-out.
     fn kin(home: String, sign_out: String) -> String {
@@ -809,7 +944,7 @@ mod tests {
         assert!(store.load(&slot).unwrap().is_none());
 
         // One this command signed in itself is stored.
-        portal.relogged = true;
+        portal.signed_in = true;
         portal.save().unwrap();
         assert!(store.load(&slot).unwrap().is_some());
     }

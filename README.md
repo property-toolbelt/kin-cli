@@ -94,8 +94,9 @@ every later command stops before it sends anything (exit 3, `password_refused`
 or `account_locked`), since each failed sign-in counts toward the account's
 lock. A try with no answer allows one more after 15 minutes. A run without a
 person asks Kin for no new code while one it asked for is still waiting (exit
-3, `code_waiting`); and when the mailbox gives no code twice, sign-ins without
-a person stop (`password_needs_person`) until you act:
+3, `code_waiting`); with a mailbox it first waits up to two minutes for the run
+that asked for the code to sign in, and uses that sign-in. When the mailbox
+gives no code twice, sign-ins without a person stop (`password_needs_person`) until you act:
 
 ```sh
 kin --profile home auth status                  # shows password_block
@@ -124,7 +125,7 @@ dialog.
 | `documents list [--policy P] [--term T]` | `document-list/v1` (documents/v1 profile) |
 | `documents download <ID> [-o PATH\|-]` / `--all -o DIR` | `document-download/v1` / `document-download-batch/v1` |
 | `payments list [--past\|--all] [--policy P]` | `payment-list/v1` |
-| `config path\|show\|set\|unset` | the profile's settings: `username`, `policy`, `otp_channel`, `mailbox`, `op_ref`. `show --profile N` is `profile-settings/v1`; `path` and `show` without it (`config-file/v1`, the whole file) need no `--profile` |
+| `config path\|show\|set\|unset` | the profile's settings: `username`, `policy`, `otp_channel`, `mailbox`, `op_ref`; `secret_sources`, which releases before 0.5.0 read, can only be unset. `show --profile N` is `profile-settings/v1`; `path` and `show` without it (`config-file/v1`, the whole file) need no `--profile` |
 | `mcp [--list-tools] [--new-token \| --http --port N]` | serves the read-only tools to Claude ([below](#use-with-claude)) |
 | `info`, `completions <shell>`, `self-update` | the standard family commands |
 

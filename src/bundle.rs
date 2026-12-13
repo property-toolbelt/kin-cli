@@ -64,6 +64,15 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+impl Bundle {
+    /// Store a sign-in's session, and in the same write clear the count of codes the
+    /// mailbox missed: a second write could fail and lose a sign-in that worked.
+    pub fn signed_in(&mut self, jar: Jar) {
+        self.jar = Some(jar);
+        self.codes_missed = 0;
+    }
+}
+
 impl std::fmt::Debug for Bundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Bundle")
@@ -1145,6 +1154,135 @@ mod tests {
             assert_eq!(next(&item).as_deref(), now);
             assert!(keychain.reads() > 1);
         }
+    }
+
+    /// A bundle with a record of a refused password, and two missed codes.
+    fn guarded_bundle() -> Bundle {
+        use pk_cli_auth::password_guard::{send_password, PasswordGuard, Sender, Unsigned, Why};
+        let mut b = Bundle {
+            password: Some("dummy-password".into()),
+            guard: PasswordGuard::for_new_password().unwrap(),
+            codes_missed: 2,
+            ..Bundle::default()
+        };
+        let refused = send_password(
+            &mut b,
+            |b| &mut b.guard,
+            1_700_000_000,
+            Sender::Run,
+            |_| Ok(()),
+            |_| CliError::Auth("blocked".into()),
+            |_| -> Result<(), Unsigned> {
+                Err(Unsigned::because(
+                    Why::Refused,
+                    CliError::Auth("refused".into()),
+                ))
+            },
+        );
+        assert!(refused.is_err());
+        assert!(b.guard.record().is_some());
+        b
+    }
+
+    /// The record and the count go out and come back; 0.4.0's reader skips both.
+    #[test]
+    fn a_bundle_keeps_its_record_and_count() {
+        let b = guarded_bundle();
+        let json = serde_json::to_string(&b).unwrap();
+        let back: Bundle = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.guard, b.guard);
+        assert_eq!(back.codes_missed, 2);
+        assert_eq!(back.password.as_deref(), Some("dummy-password"));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v["password_block"].is_object(), "{v}");
+        assert_eq!(v["codes_missed"], 2);
+    }
+
+    /// A bundle 0.4.0 wrote has neither: no record, nothing missed, and it reads.
+    #[test]
+    fn a_bundle_from_before_the_guard_reads_as_nothing_on_record() {
+        let json = r#"{"account":"someone@example.com","password":"dummy-password","jar":null}"#;
+        let b: Bundle = serde_json::from_str(json).unwrap();
+        assert!(b.guard.record().is_none());
+        assert_eq!(b.codes_missed, 0);
+        let v = serde_json::to_value(&b).unwrap();
+        assert!(
+            v.get("codes_missed").is_none() && v.get("password_block").is_none(),
+            "{v}"
+        );
+    }
+
+    /// Kin's own `save`, `load` and `delete` (over a `KeyStore`, for the tests' keychain)
+    /// do what the shared `Slot` methods do with a vault entry another profile adopted:
+    /// no read, no write, and a delete that leaves it.
+    #[test]
+    fn a_vault_entry_another_profile_adopted_is_left_as_the_shared_slot_leaves_it() {
+        use pk_cli_auth::profile::ADOPTED_BY_ANOTHER_PROFILE;
+        let dir = std::env::temp_dir().join(format!("kin-spared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = Arc::new(pk_cli_auth::vault::MemoryKeys::new());
+        let store = Store::at(keys, &dir);
+        let profiles: pk_cli_config::profile::Profiles = serde_json::from_str(&format!(
+            r#"{{"work":{{}},"owner1":{{"legacy_credential":"work/{ENTRY}"}}}}"#
+        ))
+        .unwrap();
+        let adopted = format!("work/{ENTRY}");
+        store.vault.put_json(&adopted, &guarded_bundle()).unwrap();
+        let slot = Slot::of(&profiles, &name_of("work"), ENTRY).unwrap();
+        assert!(
+            matches!(&slot, Slot::Vault(entry) if entry.spared()),
+            "{slot:?}"
+        );
+
+        let mine = Bundle::default();
+        for e in [
+            store.load(&slot).map(|_| ()).unwrap_err(),
+            store.save(&slot, &mine).unwrap_err(),
+        ] {
+            assert_eq!(
+                (e.exit_code(), e.reason()),
+                (1, Some(ADOPTED_BY_ANOTHER_PROFILE)),
+                "{e}"
+            );
+        }
+        assert!(!store.delete(&slot).unwrap());
+        assert!(store.vault.get(&adopted).unwrap().is_some());
+
+        // The shared methods, over the same vault, answer the same.
+        let keychain = CredentialStore::new("piekstra.kin.hermetic-tests");
+        let shared = slot
+            .get_json::<Bundle>(&keychain, &store.vault)
+            .unwrap_err();
+        assert_eq!(shared.reason(), Some(ADOPTED_BY_ANOTHER_PROFILE));
+        assert!(!slot.delete(&keychain, &store.vault).unwrap());
+        assert!(store.vault.get(&adopted).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The adopted keychain item holds the bundle as JSON text, as the shared
+    /// `set_json` writes it and `get_json` reads it, and a delete removes it.
+    #[test]
+    fn the_adopted_item_holds_the_bundle_as_json() {
+        let dir = std::env::temp_dir().join(format!("kin-adopted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = Arc::new(pk_cli_auth::vault::MemoryKeys::new());
+        let store = Store::at(keys.clone(), &dir);
+        let slot = Slot::Keychain(ME.into());
+        let b = guarded_bundle();
+        store.save(&slot, &b).unwrap();
+
+        let item = keys.get(ME).unwrap().unwrap();
+        let read: Bundle = serde_json::from_str(item.expose()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&b).unwrap()
+        );
+        assert_eq!(store.load(&slot).unwrap().unwrap().guard, b.guard);
+
+        assert!(store.delete(&slot).unwrap());
+        assert!(keys.get(ME).unwrap().is_none());
+        assert!(store.load(&slot).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
