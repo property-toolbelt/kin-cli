@@ -90,7 +90,7 @@ the stored password until `auth retry` or a new password.
 | No sign-in page, no login form on it, no connection before the post | not tried | nothing recorded |
 | 400, 403, 404, 429, 502, 503 or 504 to the post | not tried | nothing recorded: these come before Kin judges a password (a proxy, a rate limit, a gateway) |
 | Another status of 400 or above, or the connection lost after the post was sent | outcome unknown | one more try by itself after 15 minutes; after a second, none |
-| The sign-in form again, with no redirect, its message containing "lock" | locked | none until `auth retry` or a new password |
+| The sign-in form again, with no redirect, its message having the word "lock" or "locked" (not "blocked", "unlocked" or "clock") | locked | none until `auth retry` or a new password |
 | The sign-in form again, with no redirect, any other message | refused | none until `auth retry` or a new password |
 | A redirect to `/users/one_time_password` | taken | whatever fails after it says nothing against the password |
 

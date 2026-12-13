@@ -3,7 +3,13 @@
 All notable changes to `kin` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
-## 0.5.0 — unreleased
+## 0.5.1 — unreleased
+
+- Kin's message on the sign-in form counts as a lock only for the word "lock" or "locked" on its
+  own. "Blocked", "unlocked" or "clock" in it was read as a lock, and the remedy said to unlock the
+  account; it is a refusal now. Both stop later sends, so no extra password went out.
+
+## 0.5.0 — 2026-12-13
 
 A stored password Kin did not take is not sent again until a person acts, and a run nobody
 watches has Kin send a code only when a mailbox reads it. Up to now every command whose
