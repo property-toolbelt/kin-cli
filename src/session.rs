@@ -185,7 +185,7 @@ pub struct GuardedLogin<'a> {
     /// Set once this run asked Kin for a code.
     pub requested: std::cell::Cell<bool>,
     /// When the code this run found waiting, and requested no other for, was sent.
-    pub found_waiting: std::cell::Cell<Option<u64>>,
+    pub found_waiting: std::cell::RefCell<Option<String>>,
 }
 
 impl OtpTransport for GuardedLogin<'_> {
@@ -202,7 +202,7 @@ impl OtpTransport for GuardedLogin<'_> {
                     .as_ref()
                     .filter(|p| !p.is_stale(now(), DEFAULT_MAX_AGE_SECS));
                 if let Some(parked) = waiting {
-                    self.found_waiting.set(Some(parked.issued_at));
+                    *self.found_waiting.borrow_mut() = Some(parked.session.clone());
                     return Err(code_waiting(ctx, parked));
                 }
             }
@@ -279,26 +279,30 @@ const WAIT_FOR_OTHER_RUN: Poll = Poll {
     interval: std::time::Duration::from_secs(5),
 };
 
-/// The session another run stored while this one waited, once the code it found waiting
-/// is used up: the parked login it saw is gone or replaced, and a session other than
-/// `before` is stored. `None` when that run's sign-in stored none, or not in time.
+/// The session another run stored while this one waited: a session other than `before`,
+/// once the login it found waiting (its in-flight `session`, which stays the same however
+/// often the shared flow rewrites the rest of the parked login) is gone or replaced.
+/// `None` when none is stored before the looks are spent. A look the store did not
+/// answer counts as one that found nothing.
 pub fn sign_in_of_other_run(
     load: &dyn Fn() -> Result<Option<Bundle>, CliError>,
     before: Option<&Jar>,
-    issued_at: u64,
+    in_flight: &str,
     poll: Poll,
     pause: &dyn Fn(std::time::Duration),
-) -> Result<Option<Jar>, CliError> {
+) -> Option<Jar> {
     for _ in 0..poll.attempts {
         pause(poll.interval);
-        let b = load()?.unwrap_or_default();
-        let same_code = b.parked.as_ref().is_some_and(|p| p.issued_at == issued_at);
-        if same_code {
+        let Ok(b) = load() else { continue };
+        let b = b.unwrap_or_default();
+        if b.parked.as_ref().is_some_and(|p| p.session == in_flight) {
             continue;
         }
-        return Ok(b.jar.filter(|jar| Some(jar) != before));
+        if let Some(jar) = b.jar.filter(|jar| Some(jar) != before) {
+            return Some(jar);
+        }
     }
-    Ok(None)
+    None
 }
 
 /// The error of a run that sends nothing, since of what came of an earlier try.
@@ -355,7 +359,7 @@ pub fn login(
         sender,
         new_code,
         requested: std::cell::Cell::new(false),
-        found_waiting: std::cell::Cell::new(None),
+        found_waiting: std::cell::RefCell::new(None),
     };
     // The session there before this run, to tell a sign-in of another run from it.
     let before = match code {
@@ -386,20 +390,21 @@ pub fn login(
         flow = flow.mailbox(mail.as_ref(), query);
     }
     let done = flow.login(code);
-    match (&done, transport.found_waiting.get()) {
+    let found_waiting = transport.found_waiting.borrow().clone();
+    match (&done, found_waiting) {
         // A code this run asked for, by itself, that the mailbox did not give.
         (Err(e), _) if transport.requested.get() && !ctx.interactive && e.is_auth() => {
             Err(code_missed(ctx, e.clone()))
         }
         // Another run asked for the code waiting and reads it from the mailbox: its
         // sign-in is this one's.
-        (Err(e), Some(issued_at)) if mail.is_some() && reads_codes(ctx.cfg) => {
+        (Err(e), Some(in_flight)) if mail.is_some() && reads_codes(ctx.cfg) => {
             let load = || bundle::load(ctx.store, &ctx.slot, &ctx.account);
             let poll = wait_for_other_run();
             ctx.note("a code another run asked for is waiting; waiting for that run to sign in");
-            match sign_in_of_other_run(&load, before.as_ref(), issued_at, poll, &|d| {
+            match sign_in_of_other_run(&load, before.as_ref(), &in_flight, poll, &|d| {
                 std::thread::sleep(d)
-            })? {
+            }) {
                 Some(jar) => Ok(jar),
                 None => Err(e.clone()),
             }
@@ -730,19 +735,24 @@ mod tests {
     use super::*;
     use pk_cli_core::Reason;
 
-    /// What a run that found another run's code waiting reads, look by look.
-    fn waited(looks: Vec<Bundle>, before: Option<&Jar>) -> (Option<Jar>, usize) {
+    /// What a run that found another run's code waiting reads, look by look: the sign-in
+    /// it takes, and how many looks it made of five.
+    fn waited(looks: Vec<Result<Bundle, ()>>, before: Option<&Jar>) -> (Option<Jar>, usize) {
         let looks = std::cell::RefCell::new(looks.into_iter());
         let taken = std::cell::Cell::new(0);
         let load = || {
             taken.set(taken.get() + 1);
-            Ok(looks.borrow_mut().next())
+            match looks.borrow_mut().next() {
+                Some(Ok(b)) => Ok(Some(b)),
+                Some(Err(())) => Err(CliError::Keychain("not answered".into())),
+                None => Ok(None),
+            }
         };
         let poll = Poll {
             attempts: 5,
             interval: std::time::Duration::ZERO,
         };
-        let got = sign_in_of_other_run(&load, before, 100, poll, &|_| {}).unwrap();
+        let got = sign_in_of_other_run(&load, before, "in-flight", poll, &|_| {});
         (got, taken.get())
     }
 
@@ -752,43 +762,49 @@ mod tests {
         jar
     }
 
-    /// Two mailbox runs at once: the second takes the first one's sign-in, once the code
-    /// it found waiting is used up and a new session is stored; it stops at once when
-    /// that run stored none, and at the end of its looks when the code still waits.
+    /// Two mailbox runs at once: the second takes the first one's sign-in once a session
+    /// other than its own lapsed one is stored. The parked login is known by its in-flight
+    /// session, not by when it was issued, which the shared flow rewrites; a look that
+    /// finds it gone with the lapsed session, or that the store did not answer, is one
+    /// more look.
     #[test]
     fn a_run_that_found_a_code_waiting_takes_the_sign_in_of_the_run_that_asked() {
-        let parked = |at: u64| Some(ParkedLogin::new("in-flight", at));
         let old = jar_of("lapsed");
-        let waiting = Bundle {
+        let with = |session: &str, at: u64, jar: &Jar| Bundle {
+            jar: Some(jar.clone()),
+            parked: Some(ParkedLogin::new(session, at)),
+            ..Bundle::default()
+        };
+        let waiting = with("in-flight", 100, &old);
+        // The same login, as the shared flow writes it again with another time.
+        let rewritten = with("in-flight", 250, &old);
+        let gone = Bundle {
             jar: Some(old.clone()),
-            parked: parked(100),
             ..Bundle::default()
         };
         let signed_in = Bundle {
             jar: Some(jar_of("fresh")),
             ..Bundle::default()
         };
-        let (got, looks) = waited(vec![waiting.clone(), signed_in], Some(&old));
-        assert_eq!(got, Some(jar_of("fresh")));
-        assert_eq!(looks, 2);
+        let fresh = Some(jar_of("fresh"));
 
-        // The other run's sign-in failed: the code is gone, the lapsed session stays.
-        let failed = Bundle {
-            jar: Some(old.clone()),
-            ..Bundle::default()
-        };
-        assert_eq!(waited(vec![failed], Some(&old)), (None, 1));
+        let looks = vec![Ok(waiting.clone()), Ok(rewritten), Ok(signed_in.clone())];
+        assert_eq!(waited(looks, Some(&old)), (fresh.clone(), 3));
 
-        // Another run asked for a new code meanwhile: not a sign-in either.
-        let new_code = Bundle {
-            jar: Some(old.clone()),
-            parked: parked(200),
-            ..Bundle::default()
-        };
-        assert_eq!(waited(vec![new_code], Some(&old)), (None, 1));
+        // Gone before the session is stored: it keeps looking.
+        let looks = vec![Ok(gone.clone()), Ok(gone.clone()), Ok(signed_in.clone())];
+        assert_eq!(waited(looks, Some(&old)), (fresh.clone(), 3));
 
-        // The code still waits after every look.
-        assert_eq!(waited(vec![waiting; 5], Some(&old)), (None, 5));
+        // A look the store did not answer finds nothing.
+        let looks = vec![Err(()), Ok(signed_in)];
+        assert_eq!(waited(looks, Some(&old)), (fresh, 2));
+
+        // No sign-in in time: still waiting, a new code another run asked for, the lapsed
+        // session alone, or no answer at all.
+        let new_code = with("another", 300, &old);
+        for look in [Ok(waiting), Ok(new_code), Ok(gone), Err(())] {
+            assert_eq!(waited(vec![look; 5], Some(&old)), (None, 5));
+        }
     }
 
     /// Kin on a local port: the portal page it answers, and the sign-out.

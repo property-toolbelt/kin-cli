@@ -91,7 +91,7 @@ the stored password until `auth retry` or a new password.
 | 400, 403, 404, 429, 502, 503 or 504 to the post | not tried | nothing recorded: these come before Kin judges a password (a proxy, a rate limit, a gateway) |
 | Another status of 400 or above, or the connection lost after the post was sent | outcome unknown | one more try by itself after 15 minutes; after a second, none |
 | The sign-in form again, with no redirect, its message containing "lock" | locked | none until `auth retry` or a new password |
-| The sign-in form again, with no redirect, any other message | refused | none until a new password |
+| The sign-in form again, with no redirect, any other message | refused | none until `auth retry` or a new password |
 | A redirect to `/users/one_time_password` | taken | whatever fails after it says nothing against the password |
 
 The "lock" wording is a guess: no locked Kin account has been seen, so a locked account
