@@ -424,7 +424,8 @@ fn a_code_that_never_arrives_is_asked_for_twice_at_most() {
         .success();
     let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     assert_eq!(v["sent"], true);
-    assert_eq!(home.read_at(Some(t + 400 * 86_400)), (0, String::new()));
+    let signed_in = (0, String::new());
+    assert_eq!(home.read_at(Some(t + 400 * 86_400)), signed_in);
     assert_eq!((kin.sent(), kin.codes()), (3, 3));
 }
 
