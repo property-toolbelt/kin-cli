@@ -471,13 +471,16 @@ impl KinLogin {
     }
 }
 
-/// Whether Kin's message on the sign-in form says the account is locked: "lock" or
-/// "locked" as a word of its own, not inside "blocked", "unlocked" or "clock".
+/// The words that say an account is locked, each matched whole.
+const LOCK_WORDS: [&str; 5] = ["lock", "locks", "locked", "locking", "lockout"];
+
+/// Whether Kin's message on the sign-in form says the account is locked: one of
+/// [`LOCK_WORDS`] as a word of its own, not inside "blocked", "unlocked" or "clock".
 fn says_lock(message: &str) -> bool {
     message
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word == "lock" || word == "locked")
+        .any(|word| LOCK_WORDS.contains(&word))
 }
 
 impl OtpTransport for KinLogin {
@@ -541,6 +544,11 @@ mod tests {
             "Your account is locked.",
             "Account LOCKED",
             "Account lock in place",
+            "lock",
+            "(locked)",
+            "Too many tries: lockout for 30 minutes",
+            "Kin locks the account after five tries",
+            "Locking your account for your safety",
         ] {
             assert!(super::says_lock(said), "{said}");
         }

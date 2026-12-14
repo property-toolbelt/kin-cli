@@ -5,8 +5,8 @@ All notable changes to `kin` are documented here. Newest first. The project foll
 
 ## 0.5.1 — unreleased
 
-- Kin's message on the sign-in form counts as a lock only for the word "lock" or "locked" on its
-  own. "Blocked", "unlocked" or "clock" in it was read as a lock, and the remedy said to unlock the
+- Kin's message on the sign-in form counts as a lock only for one of the words lock, locks,
+  locked, locking or lockout on its own. "Blocked", "unlocked" or "clock" in it was read as a lock, and the remedy said to unlock the
   account; it is a refusal now. Both stop later sends, so no extra password went out.
 
 ## 0.5.0 — 2026-12-13
