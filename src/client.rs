@@ -392,7 +392,7 @@ impl KinLogin {
         }
         if page.location.is_none() && parse::is_login_page(&page.body) {
             let why = parse::form_error(&page.body).unwrap_or_default();
-            let judged = match why.to_lowercase().contains("lock") {
+            let judged = match says_lock(&why) {
                 true => Why::Locked,
                 false => Why::Refused,
             };
@@ -471,6 +471,18 @@ impl KinLogin {
     }
 }
 
+/// The words that say an account is locked, each matched whole.
+const LOCK_WORDS: [&str; 5] = ["lock", "locks", "locked", "locking", "lockout"];
+
+/// Whether Kin's message on the sign-in form says the account is locked: one of
+/// [`LOCK_WORDS`] as a word of its own, not inside "blocked", "unlocked" or "clock".
+fn says_lock(message: &str) -> bool {
+    message
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| LOCK_WORDS.contains(&word))
+}
+
 impl OtpTransport for KinLogin {
     type Session = Jar;
 
@@ -524,6 +536,32 @@ impl OtpTransport for KinLogin {
 
 #[cfg(test)]
 mod tests {
+
+    /// Only the word says a lock.
+    #[test]
+    fn a_lock_is_a_word_of_its_own() {
+        for said in [
+            "Your account is locked.",
+            "Account LOCKED",
+            "Account lock in place",
+            "lock",
+            "(locked)",
+            "Too many tries: lockout for 30 minutes",
+            "Kin locks the account after five tries",
+            "Locking your account for your safety",
+        ] {
+            assert!(super::says_lock(said), "{said}");
+        }
+        for said in [
+            "Requests are blocked",
+            "Your account was unlocked",
+            "Clock skew",
+            "",
+        ] {
+            assert!(!super::says_lock(said), "{said}");
+        }
+    }
+
     use super::*;
 
     #[test]
