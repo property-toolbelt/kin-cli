@@ -3,7 +3,13 @@
 All notable changes to `kin` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
-## 0.5.1 — unreleased
+## 0.5.2 — unreleased
+
+- Built on cli-common v0.60.0: `self-update` re-signs with the Apple Development identity when
+  the keychain has one, else `pk-cli-codesign`, and keeps the code identifier `kin`. It used to
+  put every update back on `pk-cli-codesign`, so each update raised the keychain dialog again.
+
+## 0.5.1 — 2026-12-14
 
 - Kin's message on the sign-in form counts as a lock only for one of the words lock, locks,
   locked, locking or lockout on its own. "Blocked", "unlocked" or "clock" in it was read as a lock, and the remedy said to unlock the

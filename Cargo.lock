@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "kin-cli"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -1560,8 +1560,8 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-auth"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "chacha20poly1305",
  "clap",
@@ -1578,13 +1578,13 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-buildinfo"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 
 [[package]]
 name = "pk-cli-config"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "clap",
  "getrandom 0.4.3",
@@ -1595,8 +1595,8 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-core"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "clap",
  "libc",
@@ -1608,8 +1608,8 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-documents"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "pk-cli-core",
  "serde",
@@ -1618,8 +1618,8 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-http"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "clap",
  "pk-cli-core",
@@ -1629,8 +1629,8 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-mcp"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "bytes",
  "clap",
@@ -1650,13 +1650,13 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-scrape"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 
 [[package]]
 name = "pk-cli-secrets"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "clap",
  "core-foundation 0.10.1",
@@ -1671,8 +1671,8 @@ dependencies = [
 
 [[package]]
 name = "pk-cli-selfupdate"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+version = "0.60.0"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "clap",
  "flate2",
@@ -1687,7 +1687,7 @@ dependencies = [
 [[package]]
 name = "pk-keyread"
 version = "1.0.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
+source = "git+https://github.com/piekstra/cli-common?tag=v0.60.0#9f96d038d39e3ed8db63ae7519f567761bec6177"
 dependencies = [
  "core-foundation 0.10.1",
  "libc",

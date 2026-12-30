@@ -10,6 +10,7 @@
 5. No personal data anywhere in the diff — source, docs, fixtures, commit
    messages.
 
-`make install` and every other target that builds a binary sign it with the
+`make install` and every other target that builds a binary sign it with an
+Apple Development identity when the keychain has one, else the self-signed
 `pk-cli-codesign` identity (`cli-common/scripts/setup-dev-signing.sh` creates
 it once), so macOS keychain grants survive rebuilds.
