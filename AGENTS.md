@@ -3,7 +3,7 @@
 `kin` is a read-only CLI for the Kin Insurance customer portal
 (`app.kin.com`): policies, coverages and deductibles, documents, payments.
 It conforms to the piekstra-cli/1 spec and is built on the `pk-cli-*` crates
-from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.57.0**.
+from [cli-common](https://github.com/piekstra/cli-common), pinned to **v0.60.0**.
 
 ## Layout
 
@@ -138,8 +138,9 @@ that adopted the sign-in from before profiles, the keychain item it always
 used (service `piekstra.kin`, account = the login email). One value because
 every item a freshly built binary reads is its own macOS prompt; the vault
 keeps that to one item however many profiles there are. Every
-`make` target that produces a binary signs it with the stable
-`pk-cli-codesign` identity, so a rebuild keeps the "Always Allow" grant.
+`make` target that produces a binary signs it with an Apple Development
+identity when the keychain has one, else the self-signed `pk-cli-codesign`
+identity, so a rebuild keeps the "Always Allow" grant.
 
 ## Non-negotiable conventions
 
