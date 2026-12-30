@@ -13,7 +13,7 @@ ignore = [
     # zbus 4 and zvariant 4 (2026-12-29): one D-Bus message can end the
     # connection or use up memory. The same lockfile-only path as above:
     # keyring 3's `async-secret-service`, which nothing builds
-    # (`cargo tree -i zbus@4.4.0 --target all --all-features` prints
+    # (`cargo tree -i zbus --target all --all-features` prints
     # nothing). Drop these with keyring 3.
     "RUSTSEC-2026-0740",
     "RUSTSEC-2026-0741",
